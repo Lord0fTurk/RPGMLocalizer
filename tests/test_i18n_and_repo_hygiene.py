@@ -66,8 +66,17 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertIn("needs: test", release)
         self.assertIn("python -m pytest", (ROOT / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8"))
 
-    def test_dead_widget_ui_is_gone(self) -> None:
-        self.assertFalse((ROOT / "src" / "ui").exists())
+    def test_nothing_depends_on_the_removed_widget_ui(self) -> None:
+        # The directory itself is not asserted: a stray local folder (bytecode, an old checkout)
+        # must not fail the suite. What matters is that no code imports it.
+        offenders = []
+        for path in list((ROOT / "src").rglob("*.py")) + [ROOT / "main.py"]:
+            if "src" in path.relative_to(ROOT).parts[:1] and path.relative_to(ROOT).parts[1:2] == ("ui",):
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            if re.search(r"^\s*(from|import)\s+(src\.ui|qfluentwidgets)\b", text, re.MULTILINE):
+                offenders.append(str(path.relative_to(ROOT)))
+        self.assertEqual(offenders, [])
         self.assertNotIn("Fluent", (ROOT / "requirements.txt").read_text(encoding="utf-8"))
 
 

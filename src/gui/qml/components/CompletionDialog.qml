@@ -27,18 +27,18 @@ Popup {
     anchors.centerIn: parent
 
     enter: Transition {
-        NumberAnimation { property: "opacity"; from: 0.0; to: 1.0; duration: root.themeObj ? root.themeObj.animFast : 150 }
-        NumberAnimation { property: "scale"; from: 0.92; to: 1.0; duration: root.themeObj ? root.themeObj.animFast : 150; easing.type: Easing.OutQuad }
+        NumberAnimation { property: "opacity"; from: 0.0; to: 1.0; duration: Theme.animFast }
+        NumberAnimation { property: "scale"; from: 0.92; to: 1.0; duration: Theme.animFast; easing.type: Easing.OutQuad }
     }
     exit: Transition {
-        NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: root.themeObj ? root.themeObj.animFast : 150 }
-        NumberAnimation { property: "scale"; from: 1.0; to: 0.95; duration: root.themeObj ? root.themeObj.animFast : 150; easing.type: Easing.InQuad }
+        NumberAnimation { property: "opacity"; from: 1.0; to: 0.0; duration: Theme.animFast }
+        NumberAnimation { property: "scale"; from: 1.0; to: 0.95; duration: Theme.animFast; easing.type: Easing.InQuad }
     }
 
     background: Rectangle {
         radius: 16
-        color: root.themeObj ? root.themeObj.bg2 : "#1a1a24"
-        border.color: root.isSuccess ? (root.themeObj ? root.themeObj.success : "#4ade80") : (root.themeObj ? root.themeObj.danger : "#f87171")
+        color: Theme.bg2
+        border.color: root.isSuccess ? Theme.success : Theme.danger
         border.width: 1
 
         // Top decorative accent line
@@ -46,7 +46,7 @@ Popup {
             width: parent.width - 32
             height: 3
             radius: 1.5
-            color: root.isSuccess ? (root.themeObj ? root.themeObj.success : "#4ade80") : (root.themeObj ? root.themeObj.danger : "#f87171")
+            color: root.isSuccess ? Theme.success : Theme.danger
             anchors.top: parent.top
             anchors.horizontalCenter: parent.horizontalCenter
         }
@@ -67,16 +67,17 @@ Popup {
                 width: 46
                 height: 46
                 radius: 23
-                color: root.isSuccess ? Qt.rgba(74/255, 222/255, 128/255, 0.15) : Qt.rgba(248/255, 113/255, 113/255, 0.15)
-                border.color: root.isSuccess ? Qt.rgba(74/255, 222/255, 128/255, 0.35) : Qt.rgba(248/255, 113/255, 113/255, 0.35)
+                color: Theme.alpha(root.isSuccess ? Theme.statusSuccess : Theme.statusDanger, 0.15)
+                border.color: Theme.alpha(root.isSuccess ? Theme.statusSuccess : Theme.statusDanger, 0.35)
                 border.width: 1
 
                 Text {
                     anchors.centerIn: parent
-                    text: root.isSuccess ? "✔" : "✕"
+                    text: root.isSuccess ? Icons.circleCheck : Icons.circleX
+                    font.family: Icons.family
                     font.pixelSize: 22
                     font.bold: true
-                    color: root.isSuccess ? "#4ade80" : "#f87171"
+                    color: root.isSuccess ? Theme.statusSuccess : Theme.statusDanger
                 }
             }
 
@@ -88,7 +89,7 @@ Popup {
                     text: root.isSuccess ? localeManager.strings.completion_dialog.success_title : localeManager.strings.completion_dialog.failure_title
                     font.pixelSize: 17
                     font.bold: true
-                    color: root.themeObj ? root.themeObj.textPrimary : "#f0f0ff"
+                    color: Theme.textPrimary
                 }
 
                 Text {
@@ -96,7 +97,7 @@ Popup {
                           ? localeManager.strings.completion_dialog.success_desc
                           : localeManager.strings.completion_dialog.failure_desc
                     font.pixelSize: 12
-                    color: root.themeObj ? root.themeObj.textSecondary : "#9090b8"
+                    color: Theme.textSecondary
                 }
             }
         }
@@ -106,8 +107,8 @@ Popup {
             Layout.fillWidth: true
             implicitHeight: summaryCol.implicitHeight + 24
             radius: 10
-            color: root.themeObj ? root.themeObj.bg3 : "#22222f"
-            border.color: root.themeObj ? root.themeObj.border1 : "#2e2e3e"
+            color: Theme.bg3
+            border.color: Theme.border1
             border.width: 1
 
             ColumnLayout {
@@ -121,7 +122,9 @@ Popup {
                     Layout.fillWidth: true
 
                     Text {
-                        text: root.isSuccess ? "📊" : "⚠"
+                        text: root.isSuccess ? Icons.chartColumn : Icons.triangleAlert
+                        font.family: Icons.family
+                        color: Theme.textSecondary
                         font.pixelSize: 14
                     }
 
@@ -129,7 +132,7 @@ Popup {
                         text: root.summaryText || (root.isSuccess ? localeManager.strings.completion_dialog.success_summary_fallback : localeManager.strings.completion_dialog.failure_summary_fallback)
                         font.pixelSize: 13
                         font.bold: true
-                        color: root.themeObj ? root.themeObj.textPrimary : "#f0f0ff"
+                        color: Theme.textPrimary
                         wrapMode: Text.Wrap
                         textFormat: Text.RichText
                         Layout.fillWidth: true
@@ -149,7 +152,9 @@ Popup {
                     Layout.fillWidth: true
 
                     Text {
-                        text: "📂"
+                        text: Icons.folderOpen
+                        font.family: Icons.family
+                        color: Theme.textSecondary
                         font.pixelSize: 13
                     }
 
@@ -157,7 +162,7 @@ Popup {
                         text: root.projectPath ? root.projectPath.split(/[/\\\\]/).pop() : ""
                         font.pixelSize: 12
                         font.family: "Consolas, monospace"
-                        color: root.themeObj ? root.themeObj.accentLight : "#a89bf9"
+                        color: Theme.accentLight
                         elide: Text.ElideMiddle
                         Layout.fillWidth: true
                     }
@@ -179,18 +184,18 @@ Popup {
                 implicitHeight: 36
                 radius: 8
                 color: folderBtnMouse.pressed
-                       ? (root.themeObj ? root.themeObj.bgActive : "#3a3a55")
-                       : (folderBtnMouse.containsMouse ? (root.themeObj ? root.themeObj.bgHover : "#32324a") : (root.themeObj ? root.themeObj.bg4 : "#2a2a3a"))
-                border.color: root.themeObj ? root.themeObj.border2 : "#3d3d55"
+                       ? Theme.bgActive
+                       : (folderBtnMouse.containsMouse ? Theme.bgHover : Theme.bg4)
+                border.color: Theme.border2
                 border.width: 1
 
                 RowLayout {
                     anchors.centerIn: parent
                     spacing: 6
-                    Text { text: "📁"; font.pixelSize: 12 }
+                    Icon { glyph: Icons.folderOpen; size: 13; color: Theme.textPrimary }
                     Text {
                         text: localeManager.strings.completion_dialog.open_folder_button
-                        color: root.themeObj ? root.themeObj.textPrimary : "#f0f0ff"
+                        color: Theme.textPrimary
                         font.pixelSize: 12
                         font.bold: true
                     }
@@ -218,14 +223,14 @@ Popup {
                 implicitHeight: 36
                 radius: 8
                 color: okBtnMouse.pressed
-                       ? (root.themeObj ? root.themeObj.accentDark : "#5a4dd4")
-                       : (okBtnMouse.containsMouse ? Qt.lighter(root.themeObj ? root.themeObj.accent : "#7c6cf8", 1.1) : (root.themeObj ? root.themeObj.accent : "#7c6cf8"))
-                Behavior on color { ColorAnimation { duration: root.themeObj ? root.themeObj.animFast : 130 } }
+                       ? Theme.accentDark
+                       : (okBtnMouse.containsMouse ? Qt.lighter(Theme.accent, 1.1) : Theme.accent)
+                Behavior on color { ColorAnimation { duration: Theme.animFast } }
 
                 Text {
                     anchors.centerIn: parent
                     text: localeManager.strings.common.ok
-                    color: "white"
+                    color: Theme.textOnAccent
                     font.pixelSize: 13
                     font.bold: true
                 }

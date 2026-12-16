@@ -21,18 +21,18 @@ Popup {
         Material.theme: Material.Dark
         implicitHeight: 36
         background: Rectangle {
-            color: styledCombo.popup.visible ? (t ? t.bg4 : "#2a2a3a") : (styledCombo.hovered ? (t ? t.bgHover : "#32324a") : (t ? t.bg4 : "#22222f"))
-            border.color: styledCombo.popup.visible ? (t ? t.accent : "#7c6cf8") : (t ? t.border2 : "#3d3d55")
+            color: styledCombo.popup.visible ? Theme.bg4 : (styledCombo.hovered ? Theme.bgHover : Theme.bg4)
+            border.color: styledCombo.popup.visible ? Theme.accent : Theme.border2
             border.width: 1
             radius: 8
-            Behavior on color { ColorAnimation { duration: t ? t.animFast : 130 } }
-            Behavior on border.color { ColorAnimation { duration: t ? t.animFast : 130 } }
+            Behavior on color { ColorAnimation { duration: Theme.animFast } }
+            Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
         }
         contentItem: Text {
             leftPadding: 12
             rightPadding: styledCombo.indicator.width + 8
             text: styledCombo.displayText
-            color: t ? t.textPrimary : "#ffffff"
+            color: Theme.textPrimary
             font.pixelSize: 12
             verticalAlignment: Text.AlignVCenter
             elide: Text.ElideRight
@@ -41,7 +41,7 @@ Popup {
             x: styledCombo.width - width - 10
             y: (styledCombo.height - height) / 2
             text: "▾"
-            color: t ? t.textSecondary : "#bbbbd0"
+            color: Theme.textSecondary
             font.pixelSize: 11
             rotation: styledCombo.popup.visible ? 180 : 0
             Behavior on rotation { NumberAnimation { duration: 150 } }
@@ -52,10 +52,10 @@ Popup {
             implicitHeight: contentItem.implicitHeight
             padding: 4
             background: Rectangle {
-                color: t ? t.bg3 : "#22222f"
-                border.color: t ? t.border2 : "#3d3d55"
+                color: Theme.bg3
+                border.color: Theme.border2
                 border.width: 1
-                radius: t ? t.radiusMD : 10
+                radius: Theme.radiusMD
             }
             contentItem: ListView {
                 clip: true
@@ -71,13 +71,13 @@ Popup {
                 text: styledCombo.textRole ? modelData[styledCombo.textRole] : modelData
                 font.pixelSize: 12
                 leftPadding: 8
-                color: highlighted ? "white" : (t ? t.textSecondary : "#bbbbd0")
+                color: highlighted ? Theme.textPrimary : Theme.textSecondary
                 verticalAlignment: Text.AlignVCenter
                 elide: Text.ElideRight
             }
             background: Rectangle {
-                color: highlighted ? (t ? t.accentGlow : "#1c1c30") : "transparent"
-                radius: t ? t.radiusSM : 6
+                color: highlighted ? Theme.accentGlow : "transparent"
+                radius: Theme.radiusSM
             }
         }
     }
@@ -93,14 +93,14 @@ Popup {
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
     background: Rectangle {
-        color: t ? t.bg3 : "#22222f"
-        border.color: t ? t.border2 : "#3d3d55"
+        color: Theme.bg3
+        border.color: Theme.border2
         border.width: 1
         radius: 14
 
         Rectangle {
             width: parent.width; height: 3; radius: 1.5
-            color: t ? t.accent : "#7c6cf8"
+            color: Theme.accent
             anchors.top: parent.top
         }
     }
@@ -152,7 +152,7 @@ Popup {
         var allCount = editorBackend.getScopeUntranslatedCount("all")
         opts.push({
             id: "all",
-            name: "🌐 " + localeManager.strings.auto_translate.scope_all + " (" + allCount + ")",
+            name: localeManager.strings.auto_translate.scope_all + " (" + allCount + ")",
             count: allCount
         })
 
@@ -162,7 +162,7 @@ Popup {
             var fileCount = editorBackend.getScopeUntranslatedCount("file")
             opts.push({
                 id: "file",
-                name: "📁 " + localeManager.strings.auto_translate.scope_file + " [" + curFile + "] (" + fileCount + ")",
+                name: localeManager.strings.auto_translate.scope_file + " [" + curFile + "] (" + fileCount + ")",
                 count: fileCount
             })
         }
@@ -173,7 +173,7 @@ Popup {
             var catCount = editorBackend.getScopeUntranslatedCount("category")
             opts.push({
                 id: "category",
-                name: "🏷️ " + localeManager.strings.auto_translate.scope_category + " [" + curCat + "] (" + catCount + ")",
+                name: localeManager.strings.auto_translate.scope_category + " [" + curCat + "] (" + catCount + ")",
                 count: catCount
             })
         }
@@ -184,7 +184,7 @@ Popup {
             var filtCount = editorBackend.getScopeUntranslatedCount("filtered")
             opts.push({
                 id: "filtered",
-                name: "🔍 " + localeManager.strings.auto_translate.scope_filtered + " (" + filtCount + ")",
+                name: localeManager.strings.auto_translate.scope_filtered + " (" + filtCount + ")",
                 count: filtCount
             })
         }
@@ -252,13 +252,14 @@ Popup {
                 text: localeManager.strings.auto_translate.header_title
                 font.pixelSize: 16
                 font.bold: true
-                color: t ? t.textPrimary : "#ffffff"
+                color: Theme.textPrimary
             }
             Item { Layout.fillWidth: true }
             Text {
-                text: "✕"
+                text: Icons.x
+                font.family: Icons.family
                 font.pixelSize: 14
-                color: t ? t.textMuted : "#777790"
+                color: Theme.textMuted
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
@@ -282,7 +283,7 @@ Popup {
                 contentItem: Rectangle {
                     implicitWidth: 6
                     radius: 3
-                    color: t ? t.accent : "#7c6cf8"
+                    color: Theme.accent
                     opacity: 0.6
                 }
                 background: Rectangle { color: "transparent" }
@@ -291,15 +292,15 @@ Popup {
             ColumnLayout {
                 id: formCol
                 width: formScroll.availableWidth - (formScroll.ScrollBar.vertical.visible ? 8 : 0)
-                spacing: t ? t.spaceLG : 14
+                spacing: Theme.spaceLG
 
                 // --- Info Banner ---
                 Rectangle {
                     Layout.fillWidth: true
                     implicitHeight: bannerRow.implicitHeight + 20
                     radius: 8
-                    color: Qt.rgba(124, 108, 248, 0.12)
-                    border.color: Qt.rgba(124, 108, 248, 0.3)
+                    color: Theme.alpha(Theme.accent, 0.12)
+                    border.color: Theme.alpha(Theme.accent, 0.3)
                     border.width: 1
 
                     RowLayout {
@@ -308,7 +309,9 @@ Popup {
                         anchors.margins: 10
                         spacing: 8
                         Text {
-                            text: "📋"
+                            text: Icons.clipboardCopy
+                            font.family: Icons.family
+                            color: Theme.textSecondary
                             font.pixelSize: 14
                             Layout.alignment: Qt.AlignTop
                         }
@@ -320,7 +323,7 @@ Popup {
                                 return I18n.format(localeManager.strings.auto_translate.info_banner, {count: count})
                             }
                             font.pixelSize: 12
-                            color: t ? t.textPrimary : "#ffffff"
+                            color: Theme.textPrimary
                             wrapMode: Text.Wrap
                             Layout.fillWidth: true
                         }
@@ -335,7 +338,7 @@ Popup {
                         text: localeManager.strings.auto_translate.scope_label
                         font.pixelSize: 12
                         font.bold: true
-                        color: t ? t.textSecondary : "#bbbbd0"
+                        color: Theme.textSecondary
                     }
                     StyledCombo {
                         id: scopeCombo
@@ -358,7 +361,7 @@ Popup {
                             text: localeManager.strings.auto_translate.source_lang_label
                             font.pixelSize: 12
                             font.bold: true
-                            color: t ? t.textSecondary : "#bbbbd0"
+                            color: Theme.textSecondary
                         }
                         StyledCombo {
                             id: srcCombo
@@ -376,7 +379,7 @@ Popup {
                             text: localeManager.strings.auto_translate.target_lang_label
                             font.pixelSize: 12
                             font.bold: true
-                            color: t ? t.textSecondary : "#bbbbd0"
+                            color: Theme.textSecondary
                         }
                         StyledCombo {
                             id: tgtCombo
@@ -395,7 +398,7 @@ Popup {
                         text: localeManager.strings.auto_translate.engine_label
                         font.pixelSize: 12
                         font.bold: true
-                        color: t ? t.textSecondary : "#bbbbd0"
+                        color: Theme.textSecondary
                     }
                     StyledCombo {
                         id: engineCombo
@@ -411,8 +414,8 @@ Popup {
                     Layout.fillWidth: true
                     height: 48
                     radius: 8
-                    color: t ? t.bg2 : "#1a1a24"
-                    border.color: t ? t.border1 : "#2e2e3e"
+                    color: Theme.bg2
+                    border.color: Theme.border1
                     visible: engineCombo.currentIndex === 0 // Google
 
                     RowLayout {
@@ -423,7 +426,7 @@ Popup {
                         Text {
                             text: localeManager.strings.auto_translate.google_note
                             font.pixelSize: 11
-                            color: t ? t.textSecondary : "#9a9ab2"
+                            color: Theme.textSecondary
                             wrapMode: Text.Wrap
                             Layout.fillWidth: true
                         }
@@ -438,16 +441,16 @@ Popup {
 
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 2
-                        Text { text: localeManager.strings.auto_translate.gemini_api_key_label; font.pixelSize: 11; color: t ? t.textSecondary : "#bbbbd0" }
+                        Text { text: localeManager.strings.auto_translate.gemini_api_key_label; font.pixelSize: 11; color: Theme.textSecondary }
                         Rectangle {
                             Layout.fillWidth: true; height: 32; radius: 6
-                            color: t ? t.bg2 : "#1a1a24"
-                            border.color: geminiKeyInput.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                            color: Theme.bg2
+                            border.color: geminiKeyInput.activeFocus ? Theme.accent : Theme.border1
                             TextInput {
                                 id: geminiKeyInput
                                 anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                                 verticalAlignment: TextInput.AlignVCenter
-                                color: t ? t.textPrimary : "#ffffff"
+                                color: Theme.textPrimary
                                 font.pixelSize: 12
                                 echoMode: TextInput.Password
                                 selectByMouse: true
@@ -461,16 +464,16 @@ Popup {
 
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 2
-                            Text { text: localeManager.strings.auto_translate.model_label; font.pixelSize: 11; color: t ? t.textSecondary : "#bbbbd0" }
+                            Text { text: localeManager.strings.auto_translate.model_label; font.pixelSize: 11; color: Theme.textSecondary }
                             Rectangle {
                                 Layout.fillWidth: true; height: 32; radius: 6
-                                color: t ? t.bg2 : "#1a1a24"
-                                border.color: geminiModelInput.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                                color: Theme.bg2
+                                border.color: geminiModelInput.activeFocus ? Theme.accent : Theme.border1
                                 TextInput {
                                     id: geminiModelInput
                                     anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                                     verticalAlignment: TextInput.AlignVCenter
-                                    color: t ? t.textPrimary : "#ffffff"
+                                    color: Theme.textPrimary
                                     font.pixelSize: 12
                                     selectByMouse: true
                                 }
@@ -479,7 +482,7 @@ Popup {
 
                         ColumnLayout {
                             Layout.fillWidth: true; spacing: 2
-                            Text { text: localeManager.strings.auto_translate.safety_filter_label; font.pixelSize: 11; color: t ? t.textSecondary : "#bbbbd0" }
+                            Text { text: localeManager.strings.auto_translate.safety_filter_label; font.pixelSize: 11; color: Theme.textSecondary }
                             StyledCombo {
                                 id: geminiSafetyCombo
                                 Layout.fillWidth: true
@@ -494,16 +497,16 @@ Popup {
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 4
                     visible: engineCombo.currentIndex === 2 // DeepL
-                    Text { text: localeManager.strings.auto_translate.deepl_api_key_label; font.pixelSize: 11; color: t ? t.textSecondary : "#bbbbd0" }
+                    Text { text: localeManager.strings.auto_translate.deepl_api_key_label; font.pixelSize: 11; color: Theme.textSecondary }
                     Rectangle {
                         Layout.fillWidth: true; height: 32; radius: 6
-                        color: t ? t.bg2 : "#1a1a24"
-                        border.color: deeplKeyInput.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                        color: Theme.bg2
+                        border.color: deeplKeyInput.activeFocus ? Theme.accent : Theme.border1
                         TextInput {
                             id: deeplKeyInput
                             anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                             verticalAlignment: TextInput.AlignVCenter
-                            color: t ? t.textPrimary : "#ffffff"
+                            color: Theme.textPrimary
                             font.pixelSize: 12
                             echoMode: TextInput.Password
                             selectByMouse: true
@@ -515,16 +518,16 @@ Popup {
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 4
                     visible: engineCombo.currentIndex === 3 // OpenAI
-                    Text { text: localeManager.strings.auto_translate.openai_api_key_label; font.pixelSize: 11; color: t ? t.textSecondary : "#bbbbd0" }
+                    Text { text: localeManager.strings.auto_translate.openai_api_key_label; font.pixelSize: 11; color: Theme.textSecondary }
                     Rectangle {
                         Layout.fillWidth: true; height: 32; radius: 6
-                        color: t ? t.bg2 : "#1a1a24"
-                        border.color: openaiKeyInput.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                        color: Theme.bg2
+                        border.color: openaiKeyInput.activeFocus ? Theme.accent : Theme.border1
                         TextInput {
                             id: openaiKeyInput
                             anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                             verticalAlignment: TextInput.AlignVCenter
-                            color: t ? t.textPrimary : "#ffffff"
+                            color: Theme.textPrimary
                             font.pixelSize: 12
                             echoMode: TextInput.Password
                             selectByMouse: true
@@ -536,16 +539,16 @@ Popup {
                 ColumnLayout {
                     Layout.fillWidth: true; spacing: 4
                     visible: engineCombo.currentIndex === 4 // DeepSeek
-                    Text { text: localeManager.strings.auto_translate.deepseek_api_key_label; font.pixelSize: 11; color: t ? t.textSecondary : "#bbbbd0" }
+                    Text { text: localeManager.strings.auto_translate.deepseek_api_key_label; font.pixelSize: 11; color: Theme.textSecondary }
                     Rectangle {
                         Layout.fillWidth: true; height: 32; radius: 6
-                        color: t ? t.bg2 : "#1a1a24"
-                        border.color: deepseekKeyInput.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                        color: Theme.bg2
+                        border.color: deepseekKeyInput.activeFocus ? Theme.accent : Theme.border1
                         TextInput {
                             id: deepseekKeyInput
                             anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                             verticalAlignment: TextInput.AlignVCenter
-                            color: t ? t.textPrimary : "#ffffff"
+                            color: Theme.textPrimary
                             font.pixelSize: 12
                             echoMode: TextInput.Password
                             selectByMouse: true
@@ -560,7 +563,7 @@ Popup {
                     Text {
                         text: localeManager.strings.auto_translate.local_llm_note
                         font.pixelSize: 11
-                        color: t ? t.textSecondary : "#9a9ab2"
+                        color: Theme.textSecondary
                     }
                 }
             }
@@ -577,15 +580,15 @@ Popup {
             // Cancel Button
             Rectangle {
                 width: 90; height: 36; radius: 8
-                color: cancelMouse.containsMouse ? Qt.rgba(255,255,255,0.08) : "transparent"
-                border.color: t ? t.border1 : "#3d3d55"
+                color: cancelMouse.containsMouse ? Theme.overlayPress : "transparent"
+                border.color: Theme.border1
                 border.width: 1
 
                 Text {
                     anchors.centerIn: parent
                     text: localeManager.strings.common.cancel
                     font.pixelSize: 13
-                    color: t ? t.textSecondary : "#ffffff"
+                    color: Theme.textSecondary
                 }
                 MouseArea {
                     id: cancelMouse
@@ -599,17 +602,17 @@ Popup {
             // Start Translation Button
             Rectangle {
                 width: 160; height: 36; radius: 8
-                color: startMouse.containsMouse ? Qt.lighter(t ? t.accent : "#7c6cf8", 1.1) : (t ? t.accent : "#7c6cf8")
+                color: startMouse.containsMouse ? Qt.lighter(Theme.accent, 1.1) : Theme.accent
 
                 RowLayout {
                     anchors.centerIn: parent
                     spacing: 6
-                    Text { text: "🚀"; font.pixelSize: 13 }
+                    Icon { glyph: Icons.rocket; size: 13; color: Theme.textOnAccent }
                     Text {
                         text: localeManager.strings.auto_translate.start_button
                         font.pixelSize: 13
                         font.bold: true
-                        color: "#ffffff"
+                        color: Theme.textOnAccent
                     }
                 }
 

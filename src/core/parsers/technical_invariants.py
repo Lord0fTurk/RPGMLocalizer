@@ -34,18 +34,8 @@ class JsonTechnicalInvariantVerifier:
         updated: Any,
         allowed_paths: Set[str],
     ) -> List[InvariantViolation]:
-        """Return all structural or scalar changes outside the approved path set.
-
-        Optimisation: only walks the tree when there are few approved paths
-        (structured mode).  For files with many changes (e.g. plugins.js),
-        the full walk is skipped and only the approved paths are verified.
-        """
+        """Return all structural or scalar changes outside the approved path set."""
         if not allowed_paths:
-            return []
-
-        # Walk is O(file_size) — skip for files larger than 50 top-level items
-        # (plugins.js, CommonEvents.json, Map files with many entries).
-        if isinstance(original, (list, dict)) and len(original) > 50:
             return []
 
         violations: List[InvariantViolation] = []
@@ -60,6 +50,9 @@ class JsonTechnicalInvariantVerifier:
         allowed_paths: Set[str],
         violations: List[InvariantViolation],
     ) -> None:
+        if original is updated or (type(original) is type(updated) and original == updated):
+            return
+
         if type(original) is not type(updated):
             if current_path not in allowed_paths:
                 violations.append(InvariantViolation(current_path or "<root>", "type_changed"))
@@ -97,6 +90,9 @@ class JsonTechnicalInvariantVerifier:
 
         if ".@MVCMD" in path:
             return {path.split(".@MVCMD", 1)[0]}
+
+        if ".@NOTETAG_" in path:
+            return {path.split(".@NOTETAG_", 1)[0]}
 
         if ".@NOTEBLOCK_" in path:
             return {path.split(".@NOTEBLOCK_", 1)[0]}
@@ -141,16 +137,7 @@ class JsonAssetInvariantVerifier:
         self._is_asset_text = is_asset_text
 
     def find_mutated_assets(self, original: Any, updated: Any) -> List[InvariantViolation]:
-        """Return violations where an original asset/path-like string was changed.
-
-        Optimisation: skips full-tree walk for large files (>1000 nodes).
-        The walk is O(file_size) which is too expensive for files with
-        thousands of entries (CommonEvents.json, Map files).
-        """
-        # Quick size check: skip full walk for files with too many top-level
-        # items (CommonEvents.json, plugins.js with 58 plugins, etc.)
-        if isinstance(original, (list, dict)) and len(original) > 50:
-            return []
+        """Return violations where an original asset/path-like string was changed."""
         violations: List[InvariantViolation] = []
         self._walk_asset_differences(original, updated, "", violations)
         return violations
@@ -162,6 +149,9 @@ class JsonAssetInvariantVerifier:
         current_path: str,
         violations: List[InvariantViolation],
     ) -> None:
+        if original is updated or (type(original) is type(updated) and original == updated):
+            return
+
         if isinstance(original, str):
             if self._is_asset_text(original) and original != updated:
                 violations.append(InvariantViolation(current_path or "<root>", "asset_reference_changed"))

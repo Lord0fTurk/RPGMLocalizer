@@ -20,18 +20,21 @@ Restoration Pipeline (6 Stages):
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import logging
 import re
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from src.core.text_segmenter import (
+    RPGM_CODE_PATTERN_STR,
     Segment,
     SegmentType,
     clean_text as _segmenter_clean,
     reassemble as _segmenter_reassemble,
+    segment_text,
     _find_word_boundary,
 )
 
@@ -61,52 +64,10 @@ _GREEK_TO_LATIN = str.maketrans({
 })
 
 # ---------------------------------------------------------------------------
-# Comprehensive RPG Maker Pattern Definition
+# Comprehensive RPG Maker Pattern Definition (canonical pattern in text_segmenter)
 # ---------------------------------------------------------------------------
-_RPGM_CODE_PATTERNS = (
-    r'(\[\[.*?\]\]|'                     # [[escaped]]
-    r'\{\{.*?\}\}|'                      # {{escaped}}
-    r'\\(?:[cCiIpPfFwWvVnNoOaAhHxXyY]|fs|fn|oc|ow|hc|ac|px|py|wc|tt|bg|cself|sself|self|cdb|udb|sdb|space)\[(?:[^\[\]]*|\[[^\[\]]*\])*\]|'  # Nested brackets like \C[\V[1]], \cself[66], \self[1], \cdb[0:1:0]
-    r'\\c\[\d+\]|'                       # \c[n] - color
-    r'\\C\[\d+\]|'                       # \C[n] - color (uppercase)
-    r'\\i\[\d+\]|'                       # \i[n] - icon
-    r'\\I\[\d+\]|'                       # \I[n] - icon (uppercase)
-    r'\\p\[\d+\]|'                       # \p[n] - party member name
-    r'\\P\[[^\]]+\]|'                    # \P[var] - player variable
-    r'\\f\[[^\]]+\]|'                    # \f[filename] - face image
-    r'\\n<[^>]+>|'                       # \n<name> - nameplate
-    r'\\[Nn][Cc]<[^>]+>|'                # \NC<text>/\nc<text> - Yanfly name window
-    r'\\[Ww]\[\d+\]|'                    # \W[n]/\w[n] - wait frames
-    r'\\[Ff][Bb]|'                       # \FB/\fb - font bold toggle
-    r'\\[Ff][Ii]|'                       # \FI/\fi - font italic toggle
-    r'\\[Vv]\[\d+\]|'                    # \V[n]/\v[n] - variable value
-    r'\\[Nn]\[\d+\]|'                    # \N[n]/\n[n] - actor name
-    r'\\[Ff][Ss]\[\d+\]|'               # \FS[n]/\fs[n] - font size
-    r'\\[Ff][Ss]\b|'                     # \FS without bracket
-    r'\\[Ff][Nn]<[^>]+>|'                # \FN<font>/\fn<font> - font name
-    r'\\[Oo][Cc]\[\d+\]|'               # \OC[n] - VisuStella outline color
-    r'\\[Oo][Ww]\[[^\]]+\]|'            # \OW[width]/\ow[width] - outline width
-    r'\\[Hh][Cc]\[\d+\]|'               # \HC[n] - VisuStella hex color
-    r'\\[Hh][Cc]<[^>]+>|'                # \HC<color>/\hc<color> - hex color (angle form)
-    r'\\[Aa][Cc]\[\d+\]|'               # \AC[n] - VisuStella actor color
-    r'\\[Pp][Xx]\[\d+\]|'               # \PX[n] - position X
-    r'\\[Pp][Yy]\[\d+\]|'               # \PY[n] - position Y
-    r'\\[Ww][Cc]\[\d+\]|'               # \WC[n] - window color
-    r'\\[Tt][Tt]\[[^\]]+\]|'            # \TT[text] - tooltip
-    r'\\[Bb][Gg]\[[^\]]+\]|'            # \BG[img] - background image
-    r'\\[Mm][Ss][Gg][Cc][Oo][Rr][Ee][^\[]*\[[^\]]*\]|'  # \MSGCore[...]
-    r'\\[Pp][Oo][Pp]\[[^\]]*\]|'        # \pop[...] - popup
-    r'\\[Ww][Oo][Rr][Dd][Ww][Rr][Aa][Pp]\[[^\]]*\]|'  # \WordWrap[...]
-    r'\\msghnd|'                         # \msghnd
-    r'\\[{}.<>!gG$\\nip^;|]|'            # Simple escapes (incl. \G currency, \| wait)
-    r'\b(?:if|en|req|cond|eval)\s*\((?:[^()\n]|\([^()\n]*\))+\)|'  # Choice condition plugins: if(s[1]), en(v[2]>=10)
-    r'\b[vsVS]\[\d+\]|'                 # Variable/switch references: v[2], s[10]
-    r'</?[a-zA-Z][a-zA-Z0-9_\s:-]*>|'    # XML/plugin tags: <WordWrap>, <ChoiceHelp>, <page condition>
-    r'\[(?:sad|happy|angry|sweat|confused|smirk|evil|thinking|doubt|grin|NOTE|custom)\d*\]|'  # Flavor tags
-    r'\[[^\[\]]+\])'                     # Generic [variable]
-)
-
-RPGM_CODE_RE = re.compile(_RPGM_CODE_PATTERNS)
+_RPGM_CODE_PATTERNS = RPGM_CODE_PATTERN_STR
+RPGM_CODE_RE = re.compile(RPGM_CODE_PATTERN_STR)
 
 _CRITICAL_CODE_PREFIXES = (
     # RPG Maker Standard (XP/VX/VXA/MV/MZ) - Engine Logic & Variables
@@ -117,6 +78,7 @@ _CRITICAL_CODE_PREFIXES = (
     "\\cdb[", "\\udb[", "\\sdb[",
     "\\sys[", "\\sysS[", "\\syss[",
 )
+_PERCENT_PARAM_RE = re.compile(r"^%[1-9]$")
 
 
 class ProtectionFormat(Enum):
@@ -136,13 +98,18 @@ class ProtectedText:
 
 
 def _compute_salt(text: str) -> str:
-    """Generate a short 6-char hex salt derived from text content."""
-    return hashlib.md5(text.encode("utf-8", errors="ignore")).hexdigest()[:6].upper()
+    """Generate a deterministic 6-digit numeric salt derived from text content."""
+    # Pure digits prevent translation engines from misinterpreting hex words
+    # (e.g. "2DEC25" -> "2 Aralık 25") as calendar dates.
+    digest_int = int(hashlib.md5(text.encode("utf-8", errors="ignore")).hexdigest()[:8], 16)
+    return f"{digest_int % 1_000_000:06d}"
 
 
 def _is_critical_code(code: str) -> bool:
     """Determine if a code is critical for engine stability."""
     norm = code.strip()
+    if _PERCENT_PARAM_RE.fullmatch(norm) or norm.startswith("〈TERM_"):
+        return True
     norm_lower = norm.lower()
     return any(
         norm.startswith(prefix) or norm_lower.startswith(prefix.lower())
@@ -165,12 +132,13 @@ def protect_rpgm_syntax(
     salt = _compute_salt(text)
     counter = 0
     parts: List[str] = []
-    last_idx = 0
 
-    for match in RPGM_CODE_RE.finditer(text):
-        code = match.group(0)
-        parts.append(text[last_idx:match.start()])
+    for seg in segment_text(text, merge_adjacent_codes=False):
+        if seg.type == SegmentType.TEXT:
+            parts.append(seg.content)
+            continue
 
+        code = seg.content
         if format_type == ProtectionFormat.UNICODE_BRACKET:
             token = f"\u27e6RLPH{salt}_{counter}\u27e7"
         elif format_type == ProtectionFormat.XML_TAG:
@@ -181,9 +149,7 @@ def protect_rpgm_syntax(
         token_map[token] = code
         parts.append(token)
         counter += 1
-        last_idx = match.end()
 
-    parts.append(text[last_idx:])
     return "".join(parts), token_map
 
 
@@ -336,6 +302,7 @@ def _stage45_positional_recovery(
     text: str,
     remaining: Dict[str, str],
     original_text: str,
+    all_placeholders: Optional[Dict[str, str]] = None,
 ) -> Tuple[str, Dict[str, str]]:
     """Stage 4.5: Intelligently recover missing codes (e.g. \\c[2], \\f[15], \\cself[1])
     at their relative positions instead of dropping the translation or reverting to original text.
@@ -346,9 +313,30 @@ def _stage45_positional_recovery(
     res = text
     to_remove: List[str] = []
 
+    expected_counts: Counter[str]
+    token_positions: Dict[str, int] = {}
+    cursors: Dict[str, int] = {}
+    if all_placeholders:
+        expected_counts = Counter(all_placeholders.values())
+        for full_key, original_code in all_placeholders.items():
+            start_from = cursors.get(original_code, 0)
+            pos = original_text.find(original_code, start_from)
+            if pos >= 0:
+                cursors[original_code] = pos + len(original_code)
+            token_positions[full_key] = pos
+    else:
+        expected_counts = Counter()
+        for full_key, original_code in remaining.items():
+            expected_counts[original_code] = original_text.count(original_code)
+            start_from = cursors.get(original_code, 0)
+            pos = original_text.find(original_code, start_from)
+            if pos >= 0:
+                cursors[original_code] = pos + len(original_code)
+            token_positions[full_key] = pos
+
     sorted_tokens = []
     for full_key, original_code in remaining.items():
-        pos = original_text.find(original_code)
+        pos = token_positions.get(full_key, original_text.find(original_code))
         ratio = pos / len(original_text) if pos >= 0 and len(original_text) > 0 else 0.5
         sorted_tokens.append((ratio, pos, full_key, original_code))
 
@@ -356,13 +344,14 @@ def _stage45_positional_recovery(
     sorted_tokens.sort(key=lambda x: x[1], reverse=True)
 
     for ratio, pos, full_key, original_code in sorted_tokens:
-        if original_code in res:
+        if res.count(original_code) >= expected_counts.get(original_code, 1):
             to_remove.append(full_key)
             continue
 
-        is_leading = pos == 0 or all(c.isspace() for c in original_text[:pos])
-        is_trailing = (pos + len(original_code) >= len(original_text)) or all(
-            c.isspace() for c in original_text[pos + len(original_code):]
+        is_leading = pos >= 0 and (pos == 0 or all(c.isspace() for c in original_text[:pos]))
+        is_trailing = pos >= 0 and (
+            (pos + len(original_code) >= len(original_text))
+            or all(c.isspace() for c in original_text[pos + len(original_code):])
         )
 
         if is_leading:
@@ -440,7 +429,9 @@ def restore_rpgm_syntax(
     if rem:
         res, rem = _stage4_heuristic_levenshtein(res, rem)
     if rem and original_text:
-        res, rem = _stage45_positional_recovery(res, rem, original_text)
+        res, rem = _stage45_positional_recovery(
+            res, rem, original_text, all_placeholders=placeholders
+        )
 
     res = _stage5_corruption_fallback(res, original_text, rem)
     return res
@@ -492,7 +483,9 @@ def restore_rpgm_syntax_xml(
             if pid not in handled_keys
         }
         if unhandled:
-            result, unhandled = _stage45_positional_recovery(result, unhandled, original_text)
+            result, unhandled = _stage45_positional_recovery(
+                result, unhandled, original_text, all_placeholders=id_map
+            )
 
         missing_critical = [
             code for pid, code in unhandled.items()

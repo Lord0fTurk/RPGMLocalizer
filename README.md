@@ -1,192 +1,336 @@
-# RPGMLocalizer 🎮✨
+<p align="center">
+  <img src="icon.png" width="112" alt="RPGMLocalizer logo">
+</p>
+
+<h1 align="center">RPGMLocalizer</h1>
 
 <p align="center">
-  <strong>Autonomous, engine-aware translation and localization suite for RPG Maker games.</strong><br>
-  <em>From classic Ruby titles (XP, VX, VX Ace) to modern JavaScript engines (MV, MZ).</em>
+  <b>Play any RPG Maker or WOLF RPG game in your own language.</b><br>
+  Pick the game, pick a language, press Start.<br>
+  Free, open source, and the game keeps working.
 </p>
 
 <p align="center">
-  <a href="https://github.com/Lord0fTurk/RPGMLocalizer/releases"><img src="https://img.shields.io/badge/Release-v1.0.0-blue.svg?style=flat-square" alt="Version"></a>
-  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/Python-3.12%2B-3776AB.svg?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+"></a>
-  <a href="#-supported-engines"><img src="https://img.shields.io/badge/Engines-XP%20%7C%20VX%20%7C%20VXA%20%7C%20MV%20%7C%20MZ%20%7C%20WOLF-orange.svg?style=flat-square" alt="Supported Engines"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL%20v3-green.svg?style=flat-square" alt="License"></a>
-  <a href="https://www.patreon.com/cw/LordOfTurk"><img src="https://img.shields.io/badge/Support-Patreon-FF424D.svg?style=flat-square&logo=patreon" alt="Patreon"></a>
+  <a href="https://github.com/Lord0fTurk/RPGMLocalizer/releases/latest/download/RPGMLocalizer-Windows.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Windows-Download-7C6CF8?style=for-the-badge&logo=windows&logoColor=white"></a>
+  <a href="https://github.com/Lord0fTurk/RPGMLocalizer/releases/latest/download/RPGMLocalizer-Linux.AppImage"><img alt="Download for Linux" src="https://img.shields.io/badge/Linux-Download-7C6CF8?style=for-the-badge&logo=linux&logoColor=white"></a>
+  <a href="https://github.com/Lord0fTurk/RPGMLocalizer/releases/latest/download/RPGMLocalizer-MacOS.zip"><img alt="Download for macOS" src="https://img.shields.io/badge/macOS-Download-7C6CF8?style=for-the-badge&logo=apple&logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Lord0fTurk/RPGMLocalizer/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/Lord0fTurk/RPGMLocalizer?style=flat-square&label=latest&color=111827"></a>
+  <a href="https://github.com/Lord0fTurk/RPGMLocalizer/releases"><img alt="Downloads" src="https://img.shields.io/github/downloads/Lord0fTurk/RPGMLocalizer/total?style=flat-square&color=111827"></a>
+  <a href="#which-games-work"><img alt="Engines" src="https://img.shields.io/badge/Engines-XP%20%7C%20VX%20%7C%20VXA%20%7C%20MV%20%7C%20MZ%20%7C%20WOLF-111827?style=flat-square"></a>
+  <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-111827?style=flat-square&logo=python&logoColor=white">
+</p>
+
+<p align="center">
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#which-games-work">Games</a> ·
+  <a href="#which-engine-should-i-use">Engines</a> ·
+  <a href="#why-your-game-keeps-working">Why it's safe</a> ·
+  <a href="#questions">Questions</a> ·
+  <a href="https://github.com/Lord0fTurk/RPGMLocalizer/wiki">Wiki</a> ·
+  <a href="CHANGELOG.md">What's new</a>
+</p>
+
+<p align="center">
+  <img src=".github/assets/translating.png" width="860" alt="RPGMLocalizer translating a game: engine detected, language pair, Stop button, live progress with speed and time remaining">
 </p>
 
 ---
 
-## 🌟 Why RPGMLocalizer?
+## How it works
 
-Translating RPG Maker games is notorious for breaking them. Generic translation tools treat game files as plain text, accidentally corrupting:
-- **Game Control Codes** (`\C[2]`, `\V[10]`, `\N[1]`, `\I[45]`, `\!`, `\.`...) causing crashes, missing variables, or visual glitches.
-- **Engine Script Calls & Formulas** inside event commands and database items.
-- **Plugin Parameters & Note Tags** inside `js/plugins.js`.
-- **Audio & Image Filenames** leading to missing asset game freezes.
+No programming needed. Download, run, translate.
 
-**RPGMLocalizer solves this completely.** It is built from the ground up with deep understanding of RPG Maker data structures. It isolates translatable text from all engine internals, translates the text safely, and rebuilds the game without corrupting save files, plugin logic, or scripts.
+<table>
+  <tr>
+    <td width="34%" valign="top">
+      <h3>1. Pick your game</h3>
+      Drag the game folder (or <code>Game.exe</code>, <code>index.html</code>) onto the window, or press <b>Browse</b>. The detected engine is shown right away.
+    </td>
+    <td valign="top">
+      RPGMLocalizer recognizes RPG Maker XP, VX, VX Ace, MV, MZ and WOLF RPG Editor on its own. You do not choose the engine.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3>2. Pick a language</h3>
+      Choose the game's original language (or Auto Detect), your target language and a translation engine.
+    </td>
+    <td valign="top">
+      Google Translate is selected by default and needs no account. AI engines are optional and give more natural dialogue.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <h3>3. Translate and play</h3>
+      Press <b>Start Translation</b>. A backup is made, the text is translated, the game files are rebuilt, and a summary shows what happened.
+    </td>
+    <td valign="top">
+      Stop at any time. Lines that are already translated are remembered, so you can resume later without paying twice.
+    </td>
+  </tr>
+</table>
 
----
-
-## ⚡ 3-Step Quick Start (For Players & Translators)
-
-You don't need any programming knowledge to translate your favorite games:
-
-```
-┌─────────────────────────┐     ┌─────────────────────────┐     ┌─────────────────────────┐
-│  1. Select Game Folder  │ ──> │ 2. Choose Target Lang   │ ──> │ 3. Click Translate!     │
-│  (or Game.exe directly) │     │ (and Translation Engine)│     │ Enjoy in your language! │
-└─────────────────────────┘     └─────────────────────────┘     └─────────────────────────┘
-```
-
-1. **Select Game**: Launch RPGMLocalizer, click **Browse**, and select your game directory (or `Game.exe` / `index.html`).
-2. **Configure**: Select the game's original language and your desired **Target Language**. Pick a translation engine (Google Web is free & unlimited; OpenAI/DeepSeek/Gemini offer human-like literary prose).
-3. **Translate**: Click **Start Localization**. The tool creates an automated backup, protects all engine codes, translates dialogues and database terms, formats message boxes, and rebuilds the game files. Once complete, launch the game and play!
-
----
-
-## 🚀 Key Features at a Glance
-
-| Feature | Description |
-| :--- | :--- |
-| ✍️ **In-App Translation Editor** | Built-in Master-Detail editor with sub-millisecond SQLite FTS5 search across 100,000+ lines, real-time escape code validation, dialogue context viewer, and code-safe batch replace. |
-| 🛡️ **SyntaxGuard™ Protection** | Segment-based protection separates all control codes (`\C[n]`, `\V[n]`, note tags, icons) before sending text to translators. Zero chance of engine code corruption. |
-| 🎭 **Theatrical Scene Mode** | Groups consecutive dialogue lines into dramatic scenes with speaker attribution (`[0] Harold: ...`). AI translators understand context, banter, and tone instead of translating isolated sentences. |
-| 🤖 **Multi-Engine AI Suite** | Native support for **OpenAI** (GPT-4o), **DeepSeek**, **Google Gemini**, and **100% Free Offline Local LLMs** (via Ollama or LM Studio). |
-| 🌐 **Ultra-Resilient Google Engine** | Free built-in Google Web translation with multi-mirror automatic failover (`clients5` → `batchexecute` RPC → Lingva) and smart 429 rate-limit backoff. |
-| 💾 **Project-Aware Smart Cache** | Translations are saved locally per game. If you stop and resume, or re-translate an updated game, already translated lines load instantly without costing API tokens or time. |
-| 📏 **Auto Word-Wrapping** | Eliminates text overflow outside message boxes! Injects VisuStella `<WordWrap>` tags for compatible MZ games or applies intelligent character-boundary wrapping. |
-| 📚 **Glossary & Regex Blacklist** | Lock character names, locations, and special terms so they are translated consistently across the entire game. |
-| 📦 **Safe Atomic Backups** | Full automated backup of original `data/` files before any modifications. Roll back with one click if needed. |
-| 🎨 **Modern Windows Fluent UI** | Clean, intuitive dark/light interface built with PyQt6 and Fluent Design. |
+> [!TIP]
+> Game got an update? Run it again. Lines that were already translated are loaded from the cache, and only the new ones are sent for translation.
 
 ---
 
-## 🕹️ Supported Engines
- 
-RPGMLocalizer seamlessly auto-detects and supports the entire RPG Maker lineage and WOLF RPG Editor:
+## Which games work?
 
-| Engine | Data Format | What Gets Localized | Status |
+| Engine | Data | What gets localized | Status |
 | :--- | :--- | :--- | :---: |
-| **WOLF RPG Editor (ウディタ)** | Binary (`.mps`, `CommonEvent.dat`, `*.project` + `*.dat`) | Maps, Events, Choices, Common Events, Database records, LZ4 compressed payloads | ✅ Full Support |
-| **RPG Maker MZ** | JSON (`.json`) & JavaScript (`plugins.js`) | Dialogue, Choices, System terms, Database (Skills, Items, Enemies), Plugins, VisuStella WordWrap | ✅ Full Support |
-| **RPG Maker MV** | JSON (`.json`) & JavaScript (`plugins.js`) | Dialogue, Choices, System terms, Database, Common Events, Plugin parameters | ✅ Full Support |
-| **RPG Maker VX Ace** | Ruby Marshal (`.rvdata2`) | Dialogue, System terms, Descriptions, RGSS3 Scripts, Choices | ✅ Full Support |
-| **RPG Maker VX** | Ruby Marshal (`.rvdata`) | Dialogue, Database, Terms, Legacy Shift-JIS/CP932 decodings | ✅ Full Support |
-| **RPG Maker XP** | Ruby Marshal (`.rxdata`) | Classic 2004 titles: Maps, Events, Scripts, Database | ✅ Full Support |
+| **WOLF RPG Editor** (ウディタ) | Binary `.mps`, `CommonEvent.dat`, `*.project` + `*.dat`, `Evtext/*.txt` | Maps, events, choices, common events, database records, scenario scripts | ✅ |
+| **RPG Maker MZ** | `.json` + `js/plugins.js` | Dialogue, choices, system terms, database, plugin text | ✅ |
+| **RPG Maker MV** | `.json` + `js/plugins.js` | Dialogue, choices, system terms, database, common events, plugin text | ✅ |
+| **RPG Maker VX Ace** | `.rvdata2` | Dialogue, system terms, descriptions, scripts, choices | ✅ |
+| **RPG Maker VX** | `.rvdata` | Dialogue, database, terms (Shift-JIS handled) | ✅ |
+| **RPG Maker XP** | `.rxdata` | Maps, events, scripts, database | ✅ |
 
 > [!NOTE]
-> **Encrypted Games**: If a game is packaged with encrypted archives (e.g. `.wolf` archives, `.rgss3a`, `.pck`, or encrypted MV/MZ assets), the data files must be unpacked/decrypted before localization (e.g., using **UberWolf** or **WolfDec** for WOLF games).
+> **Encrypted games** (`.wolf` archives, `.rgss3a`, encrypted MV/MZ assets) must be unpacked first, for example with [UberWolf](https://github.com/Sinflower/UberWolf) for WOLF games. RPGMLocalizer detects these packages and tells you what to do.
 
 ---
 
-## 🤖 Supported Translation Engines
+## Which engine should I use?
 
-Choose the engine that best fits your needs, budget, and privacy preferences:
-
-1. **Google Web (Free & Built-in)**
-   - No API key required.
-   - Ideal for quick, automated full-game translations.
-   - Built with browser-grade headers, connection pooling, and alternate-mirror fallback.
-2. **Modern AI / LLM (OpenAI, DeepSeek, Google Gemini)**
-   - Delivers novel-quality, culturally nuanced dialogue.
-   - Leverages **Scene Mode** to understand character personalities, sarcasm, and relationships.
-   - Supports custom system prompts and user-defined translation guidelines.
-3. **Local LLM (Ollama & LM Studio - 100% Free & Private)**
-   - Translate completely offline on your own GPU without sending data to third parties.
-   - Compatible with Llama 3, Qwen 2.5, Mistral, and custom translation fine-tunes.
-4. **DeepL & LibreTranslate**
-   - Official DeepL API support with tag handling and formality controls.
-   - LibreTranslate for self-hosted or public open-source translation servers.
-
----
+| If you want… | Use | What you need |
+| :--- | :--- | :--- |
+| **Free and instant** | Google Translate (or Lingva) | Nothing. No account, no key. |
+| **The best quality** | DeepSeek, Gemini or OpenAI | An API key from that service. |
+| **Offline and private** | Ollama / LM Studio, or Hy-MT2 | A model running on your own computer. Nothing leaves your PC. |
 
 <details>
-<summary>🇹🇷 <strong>Türkçe Hızlı Başlangıç Kılavuzu (Genişletmek için tıklayın)</strong></summary>
+<summary><b>All engines compared</b></summary>
+<br>
+
+| Engine | Needs | Notes |
+| :--- | :--- | :--- |
+| Google Translate | Nothing | The default. Switches between alternate endpoints and backs off automatically when rate-limited. |
+| Lingva | Nothing | Free Google front-end, a useful second option. |
+| DeepL | API key | Official API, formality control. |
+| OpenAI | API key | Also works with any OpenAI-compatible service through a custom base URL. |
+| DeepSeek | API key | Strong quality for a low price. |
+| Google Gemini | API key | Large context. Falls back to Google Translate if a request fails. |
+| Local LLM | Ollama or LM Studio running | Uses the model you already have loaded. 100% offline. |
+| Hy-MT2 (local) | A local Hy-MT2 model server | Dedicated profile for Tencent's translation model, with a connection check before the run. |
+| LibreTranslate | Your own server | Self-hosted, open source. |
+
+</details>
+
+---
+
+## Why your game keeps working
+
+Generic tools treat game files as plain text and break them on the first control code. RPGMLocalizer is built around not breaking anything.
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Codes stay codes</b><br>
+      Control codes like <code>\C[2]</code>, <code>\V[10]</code>, <code>\N[1]</code>, icons and note tags are separated from the text <b>before</b> it is sent to a translator, and put back afterwards. A line that comes back damaged is retried; if it still fails, it is kept for review instead of being written into your game.
+    </td>
+    <td width="50%" valign="top">
+      <b>Checked before saving</b><br>
+      Every file is verified in memory before it is written, and saved atomically. A file that takes too long to save is skipped and reported instead of freezing the app, and <b>Stop</b> always responds.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <b>Names, scripts and files stay intact</b><br>
+      Audio and image filenames, script calls, formulas, plugin bindings and internal symbols are never translated.
+    </td>
+    <td valign="top">
+      <b>Non-destructive MV/MZ patch & automatic backups</b><br>
+      For RPG Maker MV and MZ, <b>Runtime Patch Mode</b> (on by default) writes translations to an overlay folder without touching original game files, with one-click <b>Uninstall Patch</b>. For direct-write engines (XP/VX/VXA/WOLF), originals are backed up to <code>.rpgm_backup</code> with a session manifest.
+    </td>
+  </tr>
+  <tr>
+    <td valign="top">
+      <b>Fits the message box</b><br>
+      Auto word-wrap keeps translated dialogue inside the window, with optional VisuStella <code>&lt;WordWrap&gt;</code> tags for compatible MZ games.
+    </td>
+    <td valign="top">
+      <b>You have the last word</b><br>
+      The built-in editor lists every line with its original. Search every line instantly, fix a translation, check its codes, and batch-replace safely.
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src=".github/assets/editor.png" width="860" alt="The translation editor showing original and translated dialogue side by side">
+</p>
+
+---
+
+## Make it yours
+
+Dark or light, with four accent colors (cyan, emerald, indigo, amber). Open **Settings › Appearance**; the choice is remembered.
+
+<table>
+  <tr>
+    <td width="50%"><img src=".github/assets/light-theme.png" alt="The light theme"></td>
+    <td width="50%"><img src=".github/assets/appearance.png" alt="Settings: theme and accent color picker"></td>
+  </tr>
+</table>
+
+The interface is available in English, Türkçe, Deutsch, Español, Français, Português (Brasil), Русский and فارسی. It follows your system language on first launch and can be changed in **Settings**.
+
+---
+
+## Questions
+
+<details>
+<summary><b>Does it change my game files or saves?</b></summary>
+<br>
+
+Your saves are not touched. For RPG Maker MV and MZ, **Runtime Patch Mode** is enabled by default: translations live in `rpgmlocalizer_patch/overlay/` and are loaded at runtime via a lightweight plugin without overwriting original game files (click **Uninstall Patch** on the Home tab to remove it cleanly). For other engines or when Patch Mode is turned off, originals are copied into a `.rpgm_backup` folder before each file is changed.
+
+> [!IMPORTANT]
+> Keep a copy of the whole game folder before your first translation. It is the simplest way to start over.
+</details>
+
+<details>
+<summary><b>Some lines are still in the original language.</b></summary>
+<br>
+
+Technical text, file names and codes are intentionally left alone. If a translated line would have broken a control code, it is held back and listed in the **quality review** card on the home page, where you can open the report or press **Retry issues**. You can also fix any line by hand in the editor.
+</details>
+
+<details>
+<summary><b>Plugin text is not translated.</b></summary>
+<br>
+
+Translating `js/plugins.js` is off by default, because on complex plugin setups it can stall saving or crash the game. Turn on **Translate plugins.js** on the home page if you want it, and keep a backup.
+</details>
+
+<details>
+<summary><b>It stopped or crashed halfway. Did I lose everything?</b></summary>
+<br>
+
+No. Translated lines are cached per game, so starting again continues where you left off. If saving ever hangs on one file, it is skipped after 60 seconds and listed in the log.
+</details>
+
+<details>
+<summary><b>Where are settings and the cache stored?</b></summary>
+<br>
+
+On Windows in `%APPDATA%\RPGMLocalizer\`. If a file named `.portable` sits next to the program, everything is kept in the program folder instead.
+</details>
+
+<details>
+<summary><b>Windows warns me, or my antivirus flags the app.</b></summary>
+<br>
+
+The app is not code-signed, so Windows SmartScreen may show a warning: click **More info › Run anyway**. Some antivirus programs flag apps packaged with PyInstaller by mistake. The source code is open, and you can [run it from source](#for-power-users) instead.
+</details>
+
+<details>
+<summary><b>macOS says the app can't be opened.</b></summary>
+<br>
+
+The app is not notarized. Unzip it, move it to Applications, then open **System Settings › Privacy & Security** and click **Open Anyway**. If it still does not open, run this once in Terminal and try again:
+
+```bash
+xattr -cr /Applications/RPGMLocalizer.app
+```
+
+If that fails, [report it](https://github.com/Lord0fTurk/RPGMLocalizer/issues) with your macOS version and the exact message.
+</details>
+
+More help is in the [Wiki](https://github.com/Lord0fTurk/RPGMLocalizer/wiki). Found a bug? [Open an issue](https://github.com/Lord0fTurk/RPGMLocalizer/issues).
+
+<details>
+<summary>🇹🇷 <strong>Türkçe hızlı başlangıç (genişletmek için tıklayın)</strong></summary>
 
 <br>
 
-RPGMLocalizer, RPG Maker oyunlarını bozmadan, tek tıkla Türkçeleştirmeniz ve yerelleştirmeniz için geliştirilmiş gelişmiş bir masaüstü aracıdır.
+RPGMLocalizer, RPG Maker ve WOLF RPG oyunlarını bozmadan, tek tıkla yerelleştirmeniz için geliştirilmiş bir masaüstü aracıdır.
 
-### 3 Adımda Kolay Çeviri:
-1. **Oyunu Seçin**: Programı açın, **Gözat** butonuna basarak oyunun klasörünü veya doğrudan `Game.exe` dosyasını seçin.
-2. **Dilleri ve Motoru Belirleyin**: Kaynak dili (genellikle İngilizce veya Japonca) ve Hedef Dili (**Türkçe**) seçin. Çeviri motoru olarak ücretsiz Google'ı veya yüksek kaliteli yapay zeka modellerini (OpenAI, DeepSeek, Gemini, Ollama) seçebilirsiniz.
-3. **Çeviriyi Başlatın**: **Yerelleştirmeyi Başlat** butonuna tıklayın. Program otomatik olarak yedek alır, oyun içi kodları koruyarak metinleri çevirir, metin kutusu taşmalarını önlemek için satır kaydırmalarını ayarlar ve oyunu hazır hale getirir.
+1. **Oyunu seçin:** Oyun klasörünü (veya `Game.exe` / `index.html`) pencereye sürükleyin ya da **Gözat**'a basın. Oyun motoru otomatik tanınır.
+2. **Dilleri ve motoru seçin:** Kaynak dili, hedef dili ve çeviri motorunu belirleyin. Google ücretsizdir ve hesap gerektirmez; OpenAI, DeepSeek, Gemini veya yerel modeller daha doğal diyaloglar üretir.
+3. **Başlatın:** **Çeviriyi Başlat**'a basın. Program yedek alır, oyun kodlarını koruyarak metni çevirir ve dosyaları yeniden oluşturur. İstediğiniz an durdurabilirsiniz.
 
-### Sıkça Sorulan Sorular:
-- **Oyunum bozulur mu?** Hayır. RPGMLocalizer, oyun kodlarını (`\C[1]`, `\V[2]`, vb.) ve teknik fonksiyonları çeviriden önce özel olarak ayırır ve korur. Ayrıca işlem öncesi otomatik yedek alır.
-- **Yarım kalan çeviriye devam edebilir miyim?** Evet! Dahili akıllı önbellek (cache) sayesinde çevrilmiş hiçbir satır tekrar çevrilmez; elektrik kesilse veya program kapansa bile kaldığınız yerden anında devam eder.
-- **Şifreli oyunlar çevrilir mi?** Oyun dosyaları (`.json` veya `.rvdata2`) şifreli arşivler içindeyse, önce standart açıcı araçlarla (decryptor) açılmalı, ardından çevrilmelidir.
+**Sık sorulanlar**
+- **Oyunum bozulur mu?** Hayır. Oyun kodları (`\C[1]`, `\V[2]` vb.) çeviriden önce ayrılır, sonra geri yerleştirilir. Dosyalar yazılmadan önce doğrulanır ve her dosyanın yedeği `.rpgm_backup` klasörüne alınır.
+- **Yarım kalan çeviriye devam edebilir miyim?** Evet. Çevrilen satırlar oyun bazında önbellekte tutulur.
+- **Şifreli oyunlar?** `.wolf`, `.rgss3a` gibi şifreli arşivler önce açılmalıdır.
 
 </details>
 
 ---
 
-## ❓ Frequently Asked Questions (FAQ)
+## For power users
 
 <details>
-<summary><strong>Q: Does RPGMLocalizer modify my original game files permanently?</strong></summary>
+<summary><b>Run from source</b></summary>
+<br>
 
-No. Before any file is modified, RPGMLocalizer creates a complete timestamped backup inside the game directory (e.g. `_backup_original/`). You can restore original files at any time.
-</details>
+Requires Python 3.12 or newer.
 
-<details>
-<summary><strong>Q: Can I manually edit translations?</strong></summary>
-
-Yes! You can use the **Export** feature to save extracted game text into standard CSV or JSON files, edit them in Excel or any text editor, and then **Import** them back into the game.
-</details>
-
-<details>
-<summary><strong>Q: How does Scene Mode work with AI models?</strong></summary>
-
-Traditional translators translate each dialogue box in isolation, losing who is speaking to whom. RPGMLocalizer's Scene Mode analyzes the game's event commands (Code 101/401) and packages entire conversation sequences together with actor names. The AI model sees the full scene context, producing natural dialogue flow and consistent character pronouns.
-</details>
-
-<details>
-<summary><strong>Q: Where are settings and translation cache files stored?</strong></summary>
-
-RPGMLocalizer follows standard OS conventions:
-- **Windows**: `%APPDATA%\RPGMLocalizer\`
-- **Portable Mode**: If a file named `.portable` is placed in the program folder, all cache and configuration files are kept right inside the application directory.
-</details>
-
----
-
-## 🛠️ Run From Source (Developers)
-
-### Requirements
-- Python 3.12 or newer
-- Git
-
-### Installation
 ```bash
-# Clone repository
 git clone https://github.com/Lord0fTurk/RPGMLocalizer.git
 cd RPGMLocalizer
+python -m venv .venv
+```
 
-# Install dependencies
+Activate the environment: `.venv\Scripts\activate` on Windows, `source .venv/bin/activate` on Linux and macOS. Then:
+
+```bash
 pip install -r requirements.txt
-
-# Launch application
 python main.py
 ```
 
-### Running Test Suite
-RPGMLocalizer features an extensive automated test suite covering all parsers, syntax guards, and translation engines:
+On Windows, `baslat.bat` starts the app with the local `.venv` when it exists.
+</details>
+
+<details>
+<summary><b>Run the tests</b></summary>
+<br>
+
 ```bash
 python -m pytest -q
 ```
+</details>
+
+<details>
+<summary><b>How the protection works</b></summary>
+<br>
+
+- **Token shield:** for Google, DeepL and LibreTranslate, control codes are replaced by placeholders the engine leaves alone (Unicode bracket tokens, XML tags or `translate="no"` spans), then restored in several passes that repair tokens an engine changed or moved. If a critical code is lost, the original line is kept.
+- **Segment split:** for OpenAI-compatible, DeepSeek, Local LLM and Hy-MT2 engines, each line is split into text and code segments. Only the text goes to the model, and the code segments are re-inserted afterwards.
+- **Integrity checks:** dropped or altered codes, broken `{name}` / `%s` placeholders and line-break mismatches are detected, retried one line at a time, and otherwise written to a review list instead of the game.
+- **Pre-write validation:** JSON, JavaScript, Ruby Marshal and WOLF files are verified in memory before they are saved.
+
+See [AGENTS.md](AGENTS.md) for the architecture and development rules.
+</details>
 
 ---
 
-## 🤝 Support & Community
+## Support the project
 
-RPGMLocalizer is an independent open-source project. If it has helped you play or translate your favorite games, please consider supporting development:
+RPGMLocalizer is free and built in spare time. If it saved you an evening, you can help:
 
-- ☕ **Patreon**: [patreon.com/cw/LordOfTurk](https://www.patreon.com/cw/LordOfTurk)
-- 🐛 **Issue Tracker**: [GitHub Issues](https://github.com/Lord0fTurk/RPGMLocalizer/issues)
+- Star the repository, so others can find it.
+- [Support the developer on Patreon](https://www.patreon.com/cw/LordOfTurk).
+- Report bugs and ideas in [Issues](https://github.com/Lord0fTurk/RPGMLocalizer/issues), or read [CONTRIBUTING.md](CONTRIBUTING.md) to send a change.
 
 ---
 
-## 📄 License
+## License and credits
 
-This project is licensed under the **GNU General Public License v3.0**. See the [LICENSE](LICENSE) file for details.
+RPGMLocalizer is released under the [GNU General Public License v3.0](LICENSE).
+
+It builds on these open-source projects:
+
+| Project | License | Used for |
+| :--- | :---: | :--- |
+| [PyQt6 / Qt](https://www.qt.io) | GPL-3.0 / LGPL-3.0 | Desktop interface (QML) |
+| [tree-sitter](https://tree-sitter.github.io) | MIT | JavaScript analysis for plugin and script text |
+| [lz4](https://github.com/python-lz4/python-lz4) | BSD-3-Clause | WOLF RPG compressed data |
+| [Lark](https://github.com/lark-parser/lark) | MIT | RPG Maker control code grammar |
+| [Lucide](https://lucide.dev) | ISC | Interface icons. A subset of the Lucide icon font ships in `src/gui/qml/fonts/` with its license (`LUCIDE_LICENSE.txt`). |
+
+Translation engines are used through their public endpoints or official SDKs (Google Translate, Lingva, DeepL, LibreTranslate, OpenAI, Google Gemini, DeepSeek, and local OpenAI-compatible servers such as Ollama and LM Studio). The Hy-MT2 profile follows Tencent's published prompt and sampling recommendations. Hy-MT2 support and the translation quality checks were contributed by [@peresew3734](https://github.com/peresew3734).

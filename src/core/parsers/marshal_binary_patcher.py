@@ -150,8 +150,12 @@ def _build_encoding_suffix_explicit(encoding_name: str, symbol_cache: dict[str, 
 # OffsetTrackingReader
 # ---------------------------------------------------------------------------
 
+class _TrackedString(str):
+    """Distinct str subclass instance to defeat Python small-string interning."""
+
+
 class OffsetTrackingReader(rubymarshal.reader.Reader):
-    """Reader subclass that records byte offsets for every IVAR-wrapped string.
+    """Reader subclass that records byte offsets for every string in a Marshal stream.
     
     After deserialization, ``string_ranges`` maps ``id(python_object)`` to a
     ``StringByteRange`` describing exactly which bytes to patch.
@@ -161,22 +165,74 @@ class OffsetTrackingReader(rubymarshal.reader.Reader):
         super().__init__(fd, registry=registry)
         # id(deserialized_obj) → StringByteRange
         self.string_ranges: dict[int, StringByteRange] = {}
-        # Non-IVAR string ranges (plain TYPE_STRING without encoding wrapper)
-        # id(bytes_obj) → (blob_start, blob_end)
-        self._non_ivar_strings: dict[int, tuple[int, int]] = {}
+        # Object table indices referenced via TYPE_LINK ('@')
+        self.linked_object_indices: set[int] = set()
         self._ivar_context_stack: list[int] = []  # stack of TYPE_IVAR start positions
+        self._pending_blob_stack: list[tuple[int, int]] = []
+
+    @staticmethod
+    def _get_encoding(attrs):
+        encoding = "latin1"
+        if attrs.get("E") is True:
+            encoding = "utf-8"
+        elif "encoding" in attrs:
+            enc_val = attrs["encoding"]
+            if isinstance(enc_val, bytes):
+                encoding = enc_val.decode("ascii", errors="replace")
+            else:
+                encoding = str(enc_val)
+        return encoding
+
+    def _read_string_attributes_with_offsets(
+        self,
+    ) -> tuple[dict[Any, Any], int | None, int | None, int | None, int | None]:
+        """Read IVAR attributes while recording byte positions of :E and :encoding."""
+        attr_count = self.read_long()
+        attrs: dict[Any, Any] = {}
+        e_value_offset: int | None = None
+        enc_blob_start: int | None = None
+        enc_blob_end: int | None = None
+        enc_obj_index: int | None = None
+
+        for _ in range(attr_count):
+            attr_name = self.read()
+            key_name = attr_name.name if hasattr(attr_name, "name") else str(attr_name)
+
+            val_start = self.fd.tell()
+            peek = self.fd.read(1)
+            self.fd.seek(val_start)
+            next_obj_idx = len(self.objects)
+
+            attr_value = self.read()
+            val_end = self.fd.tell()
+
+            if key_name == "E" and peek in (b"T", b"F") and isinstance(attr_value, bool) and val_end == val_start + 1:
+                e_value_offset = val_start
+            elif key_name == "encoding" and peek == TYPE_STRING:
+                enc_blob_start = val_start + 1
+                enc_blob_end = val_end
+                enc_obj_index = next_obj_idx
+
+            attrs[key_name] = attr_value
+
+        return attrs, e_value_offset, enc_blob_start, enc_blob_end, enc_obj_index
 
     @staticmethod
     def _detect_bytes_encoding(raw: bytes) -> str:
-        """Detect encoding of raw bytes, with RPG Maker fallbacks."""
-        if not raw:
+        """Detect encoding of raw bytes, with strict UTF-8 and RM legacy fallbacks."""
+        if not raw or raw.isascii():
             return 'utf-8'
+        try:
+            raw.decode('utf-8')
+            return 'utf-8'
+        except UnicodeDecodeError:
+            pass
         results = charset_normalizer.from_bytes(raw)
         best = results.best()
-        if best and best.coherence >= 0.5:
+        if best and best.coherence >= 0.7:
             return best.encoding
-        # RPG Maker legacy fallbacks
-        for enc in ['shift_jis', 'cp932', 'cp1252', 'euc_jp', 'gbk', 'euc_kr']:
+        # RPG Maker legacy fallbacks (multi-byte CJK before single-byte cp1252)
+        for enc in ['cp932', 'shift_jis', 'euc_jp', 'gbk', 'cp949', 'euc_kr', 'cp1252']:
             try:
                 raw.decode(enc)
                 return enc
@@ -200,6 +256,7 @@ class OffsetTrackingReader(rubymarshal.reader.Reader):
 
         re_flags = None
         result = None
+        non_ivar_blob_range: tuple[int, int] | None = None
 
         if token == b'0':
             pass
@@ -217,13 +274,13 @@ class OffsetTrackingReader(rubymarshal.reader.Reader):
             blob_start = self.fd.tell()
             raw_bytes = self.read_blob()
             blob_end = self.fd.tell()
-            if self._ivar_context_stack:
-                self._pending_blob = (blob_start, blob_end)
+            if in_ivar and self._ivar_context_stack:
+                self._pending_blob_stack.append((blob_start, blob_end))
                 result = raw_bytes  # will be decoded in ivar block
             else:
-                # Non-IVAR string: keep raw bytes, record range
+                # Non-IVAR string: keep raw bytes, record range locally
                 result = raw_bytes
-                self._non_ivar_strings[id(result)] = (blob_start, blob_end)
+                non_ivar_blob_range = (blob_start, blob_end)
         elif token == b':':
             result = self.read_symreal()
         elif token == b'i':
@@ -278,6 +335,7 @@ class OffsetTrackingReader(rubymarshal.reader.Reader):
                     "invalid link destination: %d should be lower than %d or equal."
                     % (link_id, len(self.objects))
                 )
+            self.linked_object_indices.add(link_id)
             result = self.objects[link_id]
             if result is None:
                 raise ValueError(
@@ -328,7 +386,21 @@ class OffsetTrackingReader(rubymarshal.reader.Reader):
         # Handle IVAR attributes (encoding for strings)
         if in_ivar:
             attrs_start = self.fd.tell()
-            attributes = self.read_attributes()
+            e_value_offset: int | None = None
+            enc_blob_start: int | None = None
+            enc_blob_end: int | None = None
+            enc_obj_index: int | None = None
+
+            if token == TYPE_STRING:
+                (
+                    attributes,
+                    e_value_offset,
+                    enc_blob_start,
+                    enc_blob_end,
+                    enc_obj_index,
+                ) = self._read_string_attributes_with_offsets()
+            else:
+                attributes = self.read_attributes()
             attrs_end = self.fd.tell()
 
             if token in (TYPE_STRING, TYPE_REGEXP):
@@ -340,29 +412,32 @@ class OffsetTrackingReader(rubymarshal.reader.Reader):
 
                 if attributes and token == TYPE_STRING:
                     result = RubyString(result, attributes)
+                elif token == TYPE_STRING:
+                    result = _TrackedString(result)
 
                 # Record the full byte range for this string
-                if token == TYPE_STRING and self._ivar_context_stack:
+                if token == TYPE_STRING and self._ivar_context_stack and self._pending_blob_stack:
                     ivar_start = self._ivar_context_stack[-1]
-                    blob_start, blob_end = getattr(self, '_pending_blob', (None, None))
-                    if blob_start is not None:
-                        self.string_ranges[id(result)] = StringByteRange(
-                            ivar_start=ivar_start,
-                            blob_start=blob_start,
-                            blob_end=blob_end,
-                            attrs_start=attrs_start,
-                            attrs_end=attrs_end,
-                            encoding=encoding,
-                        )
-                        self._pending_blob = None
+                    blob_start, blob_end = self._pending_blob_stack.pop()
+                    self.string_ranges[id(result)] = StringByteRange(
+                        ivar_start=ivar_start,
+                        blob_start=blob_start,
+                        blob_end=blob_end,
+                        attrs_start=attrs_start,
+                        attrs_end=attrs_end,
+                        encoding=encoding,
+                        e_value_offset=e_value_offset,
+                        enc_blob_start=enc_blob_start,
+                        enc_blob_end=enc_blob_end,
+                        enc_obj_index=enc_obj_index,
+                    )
             elif attributes:
                 result.set_attributes(attributes)
 
         else:
             # Non-IVAR TYPE_STRING: detect encoding and record range
-            _raw = getattr(self, '_non_ivar_strings', None)
-            if token == TYPE_STRING and _raw and id(result) in _raw:
-                blob_start, blob_end = _raw[id(result)]
+            if token == TYPE_STRING and non_ivar_blob_range is not None:
+                blob_start, blob_end = non_ivar_blob_range
                 # Auto-detect encoding for non-IVAR strings (common in XP/VX)
                 encoding = self._detect_bytes_encoding(result)
                 try:
@@ -370,7 +445,7 @@ class OffsetTrackingReader(rubymarshal.reader.Reader):
                 except UnicodeDecodeError:
                     decoded = result.decode('latin1', errors='replace')
                     encoding = 'latin1'
-                result = decoded
+                result = _TrackedString(decoded)
                 self.string_ranges[id(result)] = StringByteRange(
                     ivar_start=blob_start - 1,  # include the '"' byte
                     blob_start=blob_start,
@@ -389,17 +464,36 @@ class OffsetTrackingReader(rubymarshal.reader.Reader):
 
 
 class StringByteRange:
-    """Byte range information for a single IVAR-wrapped string in a Marshal stream."""
-    __slots__ = ('ivar_start', 'blob_start', 'blob_end', 'attrs_start', 'attrs_end', 'encoding')
+    """Byte range information for a single string in a Marshal stream."""
+    __slots__ = (
+        'ivar_start', 'blob_start', 'blob_end', 'attrs_start', 'attrs_end',
+        'encoding', 'e_value_offset', 'enc_blob_start', 'enc_blob_end', 'enc_obj_index',
+    )
 
-    def __init__(self, *, ivar_start: int, blob_start: int, blob_end: int,
-                 attrs_start: int, attrs_end: int, encoding: str):
-        self.ivar_start = ivar_start   # Position of TYPE_IVAR byte
-        self.blob_start = blob_start   # Position of marshal_long for string data
-        self.blob_end = blob_end       # Position after last byte of string data
-        self.attrs_start = attrs_start # Position of ivar attributes (encoding)
-        self.attrs_end = attrs_end     # Position after last byte of attributes
-        self.encoding = encoding       # Detected encoding ('utf-8', 'latin1', 'shift_jis', etc.)
+    def __init__(
+        self,
+        *,
+        ivar_start: int,
+        blob_start: int,
+        blob_end: int,
+        attrs_start: int,
+        attrs_end: int,
+        encoding: str,
+        e_value_offset: int | None = None,
+        enc_blob_start: int | None = None,
+        enc_blob_end: int | None = None,
+        enc_obj_index: int | None = None,
+    ):
+        self.ivar_start = ivar_start          # Position of TYPE_IVAR byte (or '"' for non-IVAR)
+        self.blob_start = blob_start          # Position of marshal_long for string data
+        self.blob_end = blob_end              # Position after last byte of string data
+        self.attrs_start = attrs_start        # Position of ivar attributes (encoding)
+        self.attrs_end = attrs_end            # Position after last byte of attributes
+        self.encoding = encoding              # Detected encoding ('utf-8', 'latin1', 'shift_jis', etc.)
+        self.e_value_offset = e_value_offset  # Offset of T/F byte for :E attribute
+        self.enc_blob_start = enc_blob_start  # Blob start of :encoding string attribute
+        self.enc_blob_end = enc_blob_end      # Blob end of :encoding string attribute
+        self.enc_obj_index = enc_obj_index    # Object table index of :encoding string attribute
 
     @property
     def full_start(self) -> int:
@@ -416,12 +510,8 @@ class StringByteRange:
 # Load with offset tracking
 # ---------------------------------------------------------------------------
 
-def load_with_offsets(raw_bytes: bytes, registry=None) -> tuple[Any, dict[int, StringByteRange]]:
-    """Deserialize Ruby Marshal data while recording string byte offsets.
-    
-    Returns:
-        (deserialized_root, string_ranges_by_id)
-    """
+def _load_with_offsets_impl(raw_bytes: bytes, registry=None) -> tuple[Any, dict[int, StringByteRange], set[int]]:
+    """Deserialize Ruby Marshal data while recording string byte offsets and link targets."""
     fd = io.BytesIO(raw_bytes)
     if fd.read(1) != b'\x04':
         raise ValueError(r"Expected token \x04")
@@ -429,7 +519,17 @@ def load_with_offsets(raw_bytes: bytes, registry=None) -> tuple[Any, dict[int, S
         raise ValueError(r"Expected token \x08")
     reader = OffsetTrackingReader(fd, registry=registry)
     root = reader.read()
-    return root, reader.string_ranges
+    return root, reader.string_ranges, reader.linked_object_indices
+
+
+def load_with_offsets(raw_bytes: bytes, registry=None) -> tuple[Any, dict[int, StringByteRange]]:
+    """Deserialize Ruby Marshal data while recording string byte offsets.
+    
+    Returns:
+        (deserialized_root, string_ranges_by_id)
+    """
+    root, string_ranges, _linked = _load_with_offsets_impl(raw_bytes, registry=registry)
+    return root, string_ranges
 
 
 # ---------------------------------------------------------------------------
@@ -488,28 +588,22 @@ def _traverse_one(ref: Any, key: str) -> Any:
 BUNDLED_PATH_MARKER = '_bundled_'
 
 
-def unbundle_translations(translations: dict[str, str]) -> dict[str, str]:
-    """Expand bundled keys like 'list.6_bundled_9' into individual parameter paths.
-    
-    'prefix.6_bundled_9' with value 'line1⟦_I_⟧line2⟦_I_⟧line3⟦_I_⟧line4'
-    becomes:
-        'prefix.6.@parameters.0' → 'line1'
-        'prefix.7.@parameters.0' → 'line2'
-        'prefix.8.@parameters.0' → 'line3'
-        'prefix.9.@parameters.0' → 'line4'
-    """
+def _unbundle_translations_with_clearable(
+    translations: dict[str, str],
+) -> tuple[dict[str, str], set[str]]:
+    """Expand bundled keys and track trailing empty slots that must clear original lines."""
     from src.core.constants import REGEX_INTERNAL_MERGE
 
     result: dict[str, str] = {}
+    clearable_paths: set[str] = set()
+
     for path, value in translations.items():
         if BUNDLED_PATH_MARKER not in path:
             result[path] = value
             continue
 
-        # Split path: everything before the last dot is prefix, last part is "N_bundled_M"
         dot_pos = path.rfind('.')
         if dot_pos == -1:
-            # No prefix — the whole path is the bundle key
             prefix = ''
             bundle_key = path
         else:
@@ -523,7 +617,11 @@ def unbundle_translations(translations: dict[str, str]) -> dict[str, str]:
             result[path] = value
             continue
 
-        # Normalize internal merge separators then split
+        expected = end_idx - start_idx + 1
+        if expected <= 0:
+            result[path] = value
+            continue
+
         normalized = re.sub(
             r'(?:<b[^>]*>)?\s*[【\[\(\{\.\s⟦]*_\s*[iI]\s*_\s*[】\]\)\}\.\s⟧]*\s*(?:</b>)?',
             '【 _I_ 】',
@@ -531,22 +629,45 @@ def unbundle_translations(translations: dict[str, str]) -> dict[str, str]:
         )
         lines = re.split(REGEX_INTERNAL_MERGE, normalized, flags=re.IGNORECASE)
 
-        # Fallback: if split didn't produce enough lines, try newline split
-        expected = end_idx - start_idx + 1
         if len(lines) < expected and '\n' in value:
             lines = value.split('\n')
 
-        # Pad if needed
+        if not any(line.strip() for line in lines):
+            continue
+
+        if len(lines) > expected:
+            tail = " ".join(part.strip() for part in lines[expected - 1:] if part.strip())
+            lines = list(lines[:expected - 1]) + [tail]
+
         while len(lines) < expected:
             lines.append('')
 
         for i in range(expected):
-            line = lines[i] if i < len(lines) else ''
-            individual_path = f"{prefix}.{start_idx + i}.@parameters.0" if prefix else f"{start_idx + i}.@parameters.0"
-            if line.strip():  # Skip empty — preserve original
-                result[individual_path] = line
+            line = lines[i]
+            individual_path = (
+                f"{prefix}.{start_idx + i}.@parameters.0"
+                if prefix
+                else f"{start_idx + i}.@parameters.0"
+            )
+            result[individual_path] = line
+            if not line.strip():
+                clearable_paths.add(individual_path)
 
-    return result
+    return result, clearable_paths
+
+
+def unbundle_translations(translations: dict[str, str]) -> dict[str, str]:
+    """Expand bundled keys like 'list.6_bundled_9' into individual parameter paths.
+    
+    'prefix.6_bundled_9' with value 'line1⟦_I_⟧line2⟦_I_⟧line3⟦_I_⟧line4'
+    becomes:
+        'prefix.6.@parameters.0' → 'line1'
+        'prefix.7.@parameters.0' → 'line2'
+        'prefix.8.@parameters.0' → 'line3'
+        'prefix.9.@parameters.0' → 'line4'
+    """
+    unbundled, _clearable = _unbundle_translations_with_clearable(translations)
+    return unbundled
 
 
 # ---------------------------------------------------------------------------
@@ -591,17 +712,19 @@ def build_patch(
     byte_range: StringByteRange,
     new_text: str,
     raw_data: bytes | bytearray,
+    linked_object_indices: set[int] | None = None,
+    allow_empty: bool = False,
 ) -> PatchEntry | None:
-    """Build a patch entry for a single string replacement.
-    
-    Replaces the blob (marshal_long + raw bytes) and optionally the encoding
-    suffix if the encoding needs to change.
-    
-    For non-IVAR strings (attrs_start == attrs_end), an encoding change
-    requires upgrading to IVAR format by inserting the ``I`` byte.
+    """Build a patch entry for a single string replacement without mutating symbol tables.
+
+    Replaces the blob (marshal_long + raw bytes) and, when an IVAR string must
+    switch to UTF-8, patches existing `:E` or `:encoding` metadata in place
+    without injecting new symbols or objects.
     """
-    if not new_text.strip():
+    if not allow_empty and not new_text.strip():
         return None  # Skip empty translations — preserve original
+    if allow_empty and not new_text.strip():
+        new_text = ""
 
     target_encoding = _detect_target_encoding(byte_range.encoding, new_text)
     try:
@@ -615,34 +738,68 @@ def build_patch(
     encoding_changed = target_encoding.lower().replace('-', '').replace('_', '') != \
                        byte_range.encoding.lower().replace('-', '').replace('_', '')
 
-    # Detect non-IVAR: no attributes region
     is_non_ivar = (byte_range.attrs_start == byte_range.attrs_end)
 
     if encoding_changed:
         if is_non_ivar:
-            # Non-IVAR → IVAR upgrade: replace from '"' byte, add 'I' prefix + suffix
-            patch_bytes = b'\x49\x22' + new_marshal_long + new_str_bytes + _build_encoding_suffix(target_encoding)
-            return PatchEntry(
-                start=byte_range.ivar_start,
-                end=byte_range.blob_end,
-                new_bytes=patch_bytes,
-            )
-        else:
-            # IVAR: replace blob + encoding suffix
-            patch_bytes = new_marshal_long + new_str_bytes + _build_encoding_suffix(target_encoding)
+            # RGSS1/2 non-IVAR strings must never be upgraded to IVAR/new symbols.
             return PatchEntry(
                 start=byte_range.blob_start,
-                end=byte_range.attrs_end,
-                new_bytes=patch_bytes,
+                end=byte_range.blob_end,
+                new_bytes=new_marshal_long + new_str_bytes,
             )
-    else:
-        # Replace only the blob (marshal_long + raw bytes)
-        patch_bytes = new_marshal_long + new_str_bytes
-        return PatchEntry(
-            start=byte_range.blob_start,
-            end=byte_range.blob_end,
-            new_bytes=patch_bytes,
+
+        if target_encoding == 'utf-8':
+            if (
+                byte_range.e_value_offset is not None
+                and raw_data[byte_range.e_value_offset:byte_range.e_value_offset + 1] in (b'F', b'T')
+                and byte_range.e_value_offset >= byte_range.blob_end
+            ):
+                patch_bytes = (
+                    new_marshal_long
+                    + new_str_bytes
+                    + bytes(raw_data[byte_range.blob_end:byte_range.e_value_offset])
+                    + b'T'
+                )
+                return PatchEntry(
+                    start=byte_range.blob_start,
+                    end=byte_range.e_value_offset + 1,
+                    new_bytes=patch_bytes,
+                )
+
+            is_shared_enc = (
+                linked_object_indices is not None
+                and byte_range.enc_obj_index is not None
+                and byte_range.enc_obj_index in linked_object_indices
+            )
+            if (
+                byte_range.enc_blob_start is not None
+                and byte_range.enc_blob_end is not None
+                and not is_shared_enc
+                and byte_range.enc_blob_start >= byte_range.blob_end
+            ):
+                utf8_tag = encode_marshal_long(5) + b'UTF-8'
+                patch_bytes = (
+                    new_marshal_long
+                    + new_str_bytes
+                    + bytes(raw_data[byte_range.blob_end:byte_range.enc_blob_start])
+                    + utf8_tag
+                )
+                return PatchEntry(
+                    start=byte_range.blob_start,
+                    end=byte_range.enc_blob_end,
+                    new_bytes=patch_bytes,
+                )
+
+        raise ValueError(
+            "Cannot safely change Marshal string encoding without shifting symbol/object tables"
         )
+
+    return PatchEntry(
+        start=byte_range.blob_start,
+        end=byte_range.blob_end,
+        new_bytes=new_marshal_long + new_str_bytes,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +811,9 @@ def apply_binary_patch(
     root: Any,
     string_ranges: dict[int, StringByteRange],
     translations: dict[str, str],
+    *,
+    linked_object_indices: set[int] | None = None,
+    clearable_paths: set[str] | None = None,
 ) -> bytes | None:
     """Apply translations to a Ruby Marshal byte stream via binary patching.
     
@@ -662,16 +822,19 @@ def apply_binary_patch(
         root: Deserialized object tree from OffsetTrackingReader.
         string_ranges: Mapping of id(obj) → StringByteRange from the reader.
         translations: Pre-unbundled path → translated text mapping.
+        linked_object_indices: Object indices referenced by TYPE_LINK ('@').
+        clearable_paths: Paths allowed to write explicit empty strings.
     
     Returns:
-        Patched bytes, or None if no patches were applied.
+        Patched bytes, or None if no patches were applied or patching aborted.
     """
     patches: list[PatchEntry] = []
     failed_paths: list[str] = []
     matched_count = 0
 
     for path, new_text in translations.items():
-        if not new_text or not new_text.strip():
+        allow_empty = clearable_paths is not None and path in clearable_paths
+        if not allow_empty and (not new_text or not new_text.strip()):
             continue
 
         # Resolve path to the target object in the deserialized tree
@@ -684,17 +847,25 @@ def apply_binary_patch(
         obj_id = id(target_obj)
         byte_range = string_ranges.get(obj_id)
         if byte_range is None:
-            # Object might be a plain str (decoded from bytes by reader)
-            # Try to find it via value matching as fallback
             failed_paths.append(path)
             continue
 
-        patch = build_patch(byte_range, new_text, raw_bytes)
+        try:
+            patch = build_patch(
+                byte_range,
+                new_text,
+                raw_bytes,
+                linked_object_indices=linked_object_indices,
+                allow_empty=allow_empty,
+            )
+        except ValueError as exc:
+            logger.warning("Binary patcher aborted for %s: %s", path, exc)
+            return None
+
         if patch is not None:
             # Deduplicate: skip if the same byte range was already registered.
             # This happens when a single Marshal string is reachable via
-            # multiple paths (TYPE_LINK object sharing). The first translation
-            # encountered wins; subsequent duplicates are silently dropped.
+            # multiple paths (TYPE_LINK object sharing).
             already_seen = any(p.start == patch.start and p.end == patch.end for p in patches)
             if not already_seen:
                 patches.append(patch)
@@ -759,15 +930,20 @@ def patch_marshal_file(
     """
     # Phase 1: Deserialize with offset tracking
     try:
-        root, string_ranges = load_with_offsets(raw_bytes)
+        root, string_ranges, linked_object_indices = _load_with_offsets_impl(raw_bytes)
     except Exception as e:
         logger.error("Binary patcher: failed to deserialize: %s", e)
         return None
 
     # Phase 2: Unbundle translations
-    unbundled = unbundle_translations(translations)
+    unbundled, clearable_paths = _unbundle_translations_with_clearable(translations)
 
     # Phase 3: Apply patches
-    result = apply_binary_patch(raw_bytes, root, string_ranges, unbundled)
-
-    return result
+    return apply_binary_patch(
+        raw_bytes,
+        root,
+        string_ranges,
+        unbundled,
+        linked_object_indices=linked_object_indices,
+        clearable_paths=clearable_paths,
+    )

@@ -18,6 +18,7 @@ from src.core.editor.syntax_checker import (
     validate_codes,
 )
 from src.core.text_segmenter import SegmentType, segment_text, reassemble
+from src.utils.i18n import tr
 
 
 STORE_VERSION = 4
@@ -188,8 +189,18 @@ class EditorStore:
                     cur.execute("ALTER TABLE file_mtimes ADD COLUMN sample_crc INTEGER DEFAULT 0")
             self.conn.commit()
 
-    def is_cache_valid(self, project_files: list[str]) -> bool:
-        """Return True if stored mtimes, sizes, and CRCs match current disk files and entries exist."""
+    def _get_meta(self, key: str) -> str | None:
+        cur = self.conn.cursor()
+        cur.execute("SELECT value FROM store_meta WHERE key = ?", (key,))
+        row = cur.fetchone()
+        return row[0] if row else None
+
+    def is_cache_valid(self, project_files: list[str], target_lang: str | None = None) -> bool:
+        """Return True if stored mtimes, sizes, and CRCs match current disk files and entries exist.
+
+        When *target_lang* is given the stored rows must also have been built for that
+        language; otherwise translations resolved for another language would be shown.
+        """
         if self.db_path == ":memory:":
             return False
 
@@ -205,6 +216,9 @@ class EditorStore:
 
             cur.execute("SELECT COUNT(*) FROM entries")
             if cur.fetchone()[0] == 0:
+                return False
+
+            if target_lang is not None and self._get_meta("target_lang") != target_lang:
                 return False
 
             cur.execute("SELECT file_path, mtime, file_size, sample_crc FROM file_mtimes")
@@ -246,6 +260,7 @@ class EditorStore:
         cache_resolver: Any | None = None,
         target_lang: str = "tr",
         source_lang: str = "auto",
+        overlay_translations: dict[str, dict[str, str]] | None = None,
     ) -> int:
         """Populate database from extracted file entries, linking neighbor contexts.
 
@@ -254,6 +269,7 @@ class EditorStore:
         auto-translate pipeline finishes — never silently discards the user's work.
         """
         backup_files = backup_files or {}
+        overlay_translations = overlay_translations or {}
         with self._lock:
             cur = self.conn.cursor()
             cur.execute(
@@ -263,6 +279,10 @@ class EditorStore:
                 (os.path.normcase(os.path.normpath(r["file_path"])), r["json_path"]): r["translated_text"]
                 for r in cur.fetchall()
             }
+            previous_lang = self._get_meta("target_lang")
+            if previous_lang is not None and previous_lang != target_lang:
+                # Unsaved edits belong to another language; applying them here would corrupt it.
+                pending_edits = {}
             cur.execute("DELETE FROM entries")
             cur.execute("DELETE FROM file_mtimes")
 
@@ -289,13 +309,23 @@ class EditorStore:
                         if os.path.normcase(os.path.normpath(b_path)) == norm_fp:
                             file_backups = b_data
                             break
+
+                file_overlays = overlay_translations.get(file_path, {})
+                if not file_overlays:
+                    for o_path, o_data in overlay_translations.items():
+                        if os.path.normcase(os.path.normpath(o_path)) == norm_fp:
+                            file_overlays = o_data
+                            break
                 total_in_file = len(entries)
 
                 for idx, (path, text, tag) in enumerate(entries):
                     category = classify_category(file_name, tag)
 
-                    # Tri-layer text resolution: Vanilla vs Current Translation
-                    if path in file_backups:
+                    # Tri-layer text resolution: Overlay vs Vanilla/Backup vs Cache
+                    if path in file_overlays:
+                        original_text = text
+                        translated_text = file_overlays[path]
+                    elif path in file_backups:
                         original_text = file_backups[path]
                         translated_text = text
                     elif cache_resolver and hasattr(cache_resolver, "get"):
@@ -333,7 +363,7 @@ class EditorStore:
                     warnings = validate_codes(original_text, translated_text)
                     lines, overflow = check_line_overflow(translated_text, tag)
                     if overflow:
-                        warnings.append(f"Mesaj kutusu sınırı aşıldı ({lines}/4 satır)")
+                        warnings.append(tr("backend.warn_overflow", "Message box limit exceeded ({lines}/4 lines)", lines=lines))
 
                     has_warning = 1 if warnings else 0
                     warning_msg = " | ".join(warnings) if warnings else ""
@@ -368,6 +398,7 @@ class EditorStore:
                 mtimes,
             )
             cur.execute("INSERT OR REPLACE INTO store_meta (key, value) VALUES ('version', ?)", (str(STORE_VERSION),))
+            cur.execute("INSERT OR REPLACE INTO store_meta (key, value) VALUES ('target_lang', ?)", (target_lang,))
             self.conn.commit()
             return len(records)
 
@@ -468,7 +499,7 @@ class EditorStore:
             warnings = validate_codes(orig, new_translated)
             lines, overflow = check_line_overflow(new_translated, tag)
             if overflow:
-                warnings.append(f"Mesaj kutusu sınırı aşıldı ({lines}/4 satır)")
+                warnings.append(tr("backend.warn_overflow", "Message box limit exceeded ({lines}/4 lines)", lines=lines))
 
             has_warning = 1 if warnings else 0
             warning_msg = " | ".join(warnings) if warnings else ""
@@ -577,7 +608,7 @@ class EditorStore:
                     warnings = validate_codes(orig, new_trans)
                     lines, overflow = check_line_overflow(new_trans, tag)
                     if overflow:
-                        warnings.append(f"Mesaj kutusu sınırı aşıldı ({lines}/4 satır)")
+                        warnings.append(tr("backend.warn_overflow", "Message box limit exceeded ({lines}/4 lines)", lines=lines))
 
                     updates.append((
                         new_trans,
@@ -622,12 +653,27 @@ class EditorStore:
                 originals[fp][jp] = orig
             return changes, originals
 
-    def mark_saved(self, saved_files: list[str]) -> None:
-        """Mark specified files as unmodified and update their mtimes, sizes, and sample CRCs."""
+    def mark_saved(
+        self,
+        saved_files: list[str],
+        saved_changes: dict[str, dict[str, str]] | None = None,
+    ) -> None:
+        """Mark specified files as unmodified and update their mtimes, sizes, and sample CRCs.
+
+        With *saved_changes* (file -> json_path -> text actually written) only rows whose text
+        still matches are cleared, so an edit made while a background save ran stays pending.
+        """
         with self._lock:
             cur = self.conn.cursor()
             for fp in saved_files:
-                cur.execute("UPDATE entries SET is_modified = 0 WHERE file_path = ?", (fp,))
+                written = (saved_changes or {}).get(fp)
+                if written is None:
+                    cur.execute("UPDATE entries SET is_modified = 0 WHERE file_path = ?", (fp,))
+                else:
+                    cur.executemany(
+                        "UPDATE entries SET is_modified = 0 WHERE file_path = ? AND json_path = ? AND translated_text = ?",
+                        [(fp, json_path, text) for json_path, text in written.items()],
+                    )
                 try:
                     if os.path.exists(fp):
                         mtime = os.path.getmtime(fp)
@@ -781,7 +827,7 @@ class EditorStore:
                 warnings = validate_codes(orig, new_text)
                 lines, overflow = check_line_overflow(new_text, tag)
                 if overflow:
-                    warnings.append(f"Mesaj kutusu sınırı aşıldı ({lines}/4 satır)")
+                    warnings.append(tr("backend.warn_overflow", "Message box limit exceeded ({lines}/4 lines)", lines=lines))
 
                 updates.append((
                     new_text,

@@ -6,13 +6,15 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
-from .base import BaseTranslator, TranslationEngine
+from .base import BaseTranslator
 from .google import GoogleTranslator
+from .nvidia import NvidiaTranslator
 from .services import (
     DeepLTranslator,
     DeepSeekTranslator,
+    OpenRouterTranslator,
     LibreTranslateTranslator,
     LocalLLMTranslator,
     HyMT2Translator,
@@ -21,6 +23,11 @@ from .services import (
 )
 
 logger = logging.getLogger("TranslatorFactory")
+
+
+def _retries(settings: Dict[str, Any]) -> int:
+    """Persisted retry budget, clamped to a sane range."""
+    return max(1, min(10, int(settings.get("max_retries") or 3)))
 
 
 def _build_deepl_translator(settings: Dict[str, Any], timeout: int) -> DeepLTranslator:
@@ -55,6 +62,7 @@ def _build_google_translator(
         concurrency=concurrency,
         batch_size=batch_size,
         timeout_seconds=timeout,
+        max_retries=_retries(settings),
         use_multi_endpoint=bool(settings.get("use_multi_endpoint", True)),
         enable_lingva_fallback=bool(settings.get("enable_lingva_fallback", engine_name == "lingva")),
     )
@@ -73,6 +81,28 @@ def _build_deepseek_translator(
         concurrency=concurrency,
         batch_size=batch_size,
         timeout_seconds=timeout,
+        max_retries=_retries(settings),
+    )
+
+
+def _build_openrouter_translator(
+    settings: Dict[str, Any], concurrency: int, batch_size: int, timeout: int
+) -> OpenRouterTranslator:
+    return OpenRouterTranslator(
+        api_key=str(settings.get("openrouter_api_key", "") or settings.get("api_key", "")),
+        model=str(settings.get("openrouter_model", "")),
+        concurrency=max(concurrency, 8),  # many small hosted models; the account limit is the real bound
+        batch_size=batch_size,
+        timeout_seconds=timeout,
+        max_retries=_retries(settings),
+    )
+
+
+def _build_nvidia_translator(settings: Dict[str, Any], timeout: int) -> NvidiaTranslator:
+    return NvidiaTranslator(
+        api_key=str(settings.get("nvidia_api_key", "")),
+        model=str(settings.get("nvidia_model", "")),
+        timeout_seconds=max(60, timeout),
     )
 
 
@@ -91,6 +121,7 @@ def _build_openai_translator(
         concurrency=concurrency,
         batch_size=batch_size,
         timeout_seconds=timeout,
+        max_retries=_retries(settings),
     )
 
 
@@ -160,6 +191,7 @@ def _build_local_llm_translator(
         concurrency=concurrency,
         batch_size=batch_size,
         timeout_seconds=timeout,
+        max_retries=_retries(settings),
     )
 
 
@@ -181,7 +213,8 @@ def create_translator(settings: Dict[str, Any]) -> BaseTranslator:
     engine_name = str(settings.get("engine", "google")).lower().strip()
     concurrency = int(settings.get("concurrent_requests", 12))
     batch_size = int(settings.get("batch_size", 15))
-    timeout = int(settings.get("timeout_seconds", 30))
+    # `request_timeout` is the persisted setting; `timeout_seconds` stays as an explicit override.
+    timeout = int(settings.get("timeout_seconds") or settings.get("request_timeout") or 30)
 
     match engine_name:
         case "deepl":
@@ -192,6 +225,10 @@ def create_translator(settings: Dict[str, Any]) -> BaseTranslator:
             return _build_pseudo_translator(settings)
         case "deepseek":
             return _build_deepseek_translator(settings, concurrency, batch_size, timeout)
+        case "openrouter":
+            return _build_openrouter_translator(settings, concurrency, batch_size, timeout)
+        case "nvidia":
+            return _build_nvidia_translator(settings, timeout)
         case "openai":
             return _build_openai_translator(settings, concurrency, batch_size, timeout)
         case "gemini":

@@ -10,6 +10,164 @@ Item {
     property var themeObj: null
     property var t: themeObj
 
+    Dialog {
+        id: reviewDialog
+        objectName: "translationReviewDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        width: parent ? Math.min(parent.width - 32, 760) : 760
+        height: parent ? Math.min(parent.height - 32, 620) : 620
+        title: localeManager.strings.home.quality_review_title
+
+        property var selectedRows: []
+        readonly property var visibleRows: {
+            const query = reviewSearch.text.trim().toLowerCase()
+            return appBackend.qualityIssues.map((issue, row) => ({issue: issue, row: row}))
+                .filter(entry => [entry.issue.file, entry.issue.key, entry.issue.original, entry.issue.candidate,
+                    reviewDialog.reasonText(entry.issue)].some(value => value.toLowerCase().includes(query)))
+        }
+
+        function reasonText(issue) {
+            if (issue.kind === "unchanged")
+                return localeManager.strings.home.quality_unchanged
+            if (issue.kind === "save")
+                return localeManager.strings.home.quality_save_failed + " · " + issue.reason
+            if (issue.kind === "missing")
+                return localeManager.strings.home.quality_missing_result
+            return issue.reason
+        }
+
+        onOpened: {
+            selectedRows = []
+            reviewSearch.clear()
+            reviewSearch.forceActiveFocus()
+        }
+        Connections {
+            target: appBackend
+            function onQualityIssuesChanged() { reviewDialog.selectedRows = [] }
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.spaceSM
+            TextField {
+                id: reviewSearch
+                Layout.fillWidth: true
+                placeholderText: localeManager.strings.home.quality_search
+            }
+            ListView {
+                id: reviewList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: reviewDialog.visibleRows
+                ScrollBar.vertical: ScrollBar {}
+                delegate: RowLayout {
+                    id: reviewRow
+                    required property var modelData
+                    readonly property var issue: modelData.issue
+                    width: reviewList.width - Theme.spaceMD
+                    spacing: Theme.spaceSM
+                    CheckBox {
+                        objectName: "translationReviewSelect"
+                        Layout.alignment: Qt.AlignTop
+                        Accessible.name: reviewRow.issue.key
+                        checked: reviewDialog.selectedRows.includes(reviewRow.modelData.row)
+                        onToggled: {
+                            const row = reviewRow.modelData.row
+                            reviewDialog.selectedRows = checked
+                                ? reviewDialog.selectedRows.concat([row])
+                                : reviewDialog.selectedRows.filter(value => value !== row)
+                        }
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceXS
+                        ReviewText {
+                            text: reviewRow.issue.file.split(String.fromCharCode(92)).join("/").split("/").slice(-3).join("/")
+                                + " · " + reviewRow.issue.key
+                            color: Theme.textSecondary
+                            font.pixelSize: Theme.fontSizeXS
+                        }
+                        ReviewText { text: reviewRow.issue.original }
+                        ReviewText {
+                            text: reviewRow.issue.candidate
+                            visible: text.length > 0 && text !== reviewRow.issue.original
+                            color: Theme.textSecondary
+                        }
+                        ReviewText {
+                            text: reviewDialog.reasonText(reviewRow.issue)
+                            color: Theme.statusWarning
+                        }
+                        Hairline {}
+                    }
+                }
+            }
+            ReviewText {
+                visible: reviewList.count === 0
+                text: localeManager.strings.home.quality_no_matches
+                color: Theme.textSecondary
+            }
+            Button {
+                objectName: "translationReviewRetry"
+                Layout.alignment: Qt.AlignRight
+                text: localeManager.strings.home.quality_retry_selected
+                enabled: !appBackend.isRunning && reviewDialog.selectedRows.length > 0
+                onClicked: {
+                    appBackend.retrySelectedQualityIssues(reviewDialog.selectedRows.map(row => String(row)))
+                    reviewDialog.close()
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: patchDiagnostics
+        objectName: "patchDiagnosticsDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        width: parent ? Math.min(parent.width - 32, 640) : 640
+        height: parent ? Math.min(parent.height - 32, 360) : 360
+        title: localeManager.strings.home.patch_diagnostics
+        onOpened: appBackend.refreshPatchDiagnostics()
+        contentItem: ColumnLayout {
+            ReviewText {
+                text: appBackend.patchRuntimeLoaded
+                    ? localeManager.strings.home.patch_runtime_loaded
+                    : localeManager.strings.home.patch_runtime_pending
+                color: appBackend.patchRuntimeLoaded ? Theme.statusSuccess : Theme.textSecondary
+            }
+            ReviewText {
+                visible: appBackend.patchUnmatchedLocales.length > 0
+                text: localeManager.strings.home.patch_unmatched_locales
+                color: Theme.statusWarning
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                TextArea {
+                    readOnly: true
+                    textFormat: TextEdit.PlainText
+                    wrapMode: TextEdit.Wrap
+                    text: appBackend.patchUnmatchedLocales.join(String.fromCharCode(10))
+                }
+            }
+            Button {
+                Layout.alignment: Qt.AlignRight
+                text: localeManager.strings.home.patch_refresh_diagnostics
+                onClicked: appBackend.refreshPatchDiagnostics()
+            }
+        }
+    }
+
+    component ReviewText: Text {
+        Layout.fillWidth: true
+        textFormat: Text.PlainText
+        wrapMode: Text.Wrap
+        color: Theme.textPrimary
+    }
+
     function formatRemaining(seconds) {
         if (seconds < 0) return "—"
         var hours = Math.floor(seconds / 3600)
@@ -23,18 +181,11 @@ Item {
     // =========================================================
     // REUSABLE COMPONENTS
     // =========================================================
-    component AppCard: Rectangle {
-        color: t ? t.bg3 : "#22222f"
-        border.color: t ? t.border1 : "#2e2e3e"
-        border.width: 1
-        radius: 12
-    }
-
     component SectionLabel: Text {
-        font.pixelSize: t ? t.fontSizeXS : 10
+        font.pixelSize: Theme.fontSizeXS
         font.bold: true
         font.letterSpacing: 1.0
-        color: t ? t.textMuted : "#55556a"
+        color: Theme.textMuted
     }
 
     component InputField: ColumnLayout {
@@ -44,21 +195,21 @@ Item {
         property string placeholder: ""
         property bool isPassword: false
         signal editingFinished(string newText)
-        spacing: t ? t.spaceXS : 4
+        spacing: Theme.spaceXS
         Layout.fillWidth: true
 
         Text {
             text: inputComp.label
             font.pixelSize: 11
             font.bold: true
-            color: t ? t.textSecondary : "#9090b8"
+            color: Theme.textSecondary
         }
         Rectangle {
             Layout.fillWidth: true
             implicitHeight: 34
             radius: 8
-            color: t ? t.bg4 : "#2a2a3a"
-            border.color: txtInput.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border2 : "#3d3d55")
+            color: Theme.bg4
+            border.color: txtInput.activeFocus ? Theme.accent : Theme.border2
             border.width: 1
 
             TextField {
@@ -67,13 +218,22 @@ Item {
                 anchors.leftMargin: 10
                 anchors.rightMargin: 10
                 text: inputComp.text
-                placeholderText: inputComp.placeholder
                 echoMode: inputComp.isPassword ? TextInput.Password : TextInput.Normal
-                color: t ? t.textPrimary : "#f0f0ff"
-                placeholderTextColor: t ? t.textMuted : "#55556a"
-                font.pixelSize: t ? t.fontSizeSM : 12
+                leftPadding: 2; rightPadding: 2
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontSizeSM
                 background: Item {}
                 onEditingFinished: inputComp.editingFinished(text)
+                // Own placeholder: Material's floating one overlaps the value.
+                Label {
+                    anchors.left: parent.left; anchors.leftMargin: 2
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: txtInput.text.length === 0
+                    text: inputComp.placeholder
+                    color: Theme.textMuted; font.pixelSize: Theme.fontSizeSM
+                    elide: Text.ElideRight
+                    width: parent.width - 4
+                }
             }
         }
     }
@@ -82,24 +242,21 @@ Item {
         id: accentBtn
         property string label: "Button"
         property bool enabled_: true
+        property bool danger: false   // solid red, used for the Stop action
         signal clicked()
         implicitHeight: 38
-        radius: 9
+        radius: Theme.radiusControl
         opacity: enabled_ ? 1.0 : 0.4
-        gradient: Gradient {
-            orientation: Gradient.Horizontal
-            GradientStop { position: 0.0; color: t ? t.accentDark : "#5a4dd4" }
-            GradientStop { position: 1.0; color: t ? t.accent    : "#7c6cf8" }
-        }
-        Behavior on opacity { NumberAnimation { duration: t ? t.animFast : 130 } }
-        Rectangle {
-            anchors.fill: parent; radius: parent.radius
-            color: abMouse.containsMouse ? Qt.rgba(255,255,255,0.08) : "transparent"
-            Behavior on color { ColorAnimation { duration: t ? t.animFast : 130 } }
-        }
+        // Flat fill: the accent is reserved for the one primary action (no gradients).
+        color: accentBtn.danger
+               ? (abMouse.containsMouse ? Theme.destructiveHover : Theme.destructive)
+               : (abMouse.containsMouse ? Theme.accentHover : Theme.accent)
+        Behavior on opacity { NumberAnimation { duration: Theme.animFast } }
+        Behavior on color { ColorAnimation { duration: Theme.animFast } }
         Text {
             anchors.centerIn: parent; text: accentBtn.label
-            color: "white"; font.pixelSize: t ? t.fontSizeMD : 13; font.bold: true
+            color: accentBtn.danger ? Theme.white : Theme.textOnAccent
+            font.pixelSize: Theme.fontSizeMD; font.bold: true
         }
         MouseArea {
             id: abMouse; anchors.fill: parent; hoverEnabled: true
@@ -109,40 +266,25 @@ Item {
         }
     }
 
-    component GhostButton: Rectangle {
-        id: ghostBtn
-        property string label: "Button"
-        signal clicked()
-        implicitHeight: 36; radius: 9
-        color: gbMouse.pressed ? (t ? t.bg4 : "#2a2a3a") : (gbMouse.containsMouse ? (t ? t.bgHover : "#32324a") : "transparent")
-        border.color: t ? t.border2 : "#3d3d55"; border.width: 1
-        Behavior on color { ColorAnimation { duration: t ? t.animFast : 130 } }
-        Text { anchors.centerIn: parent; text: ghostBtn.label; color: t ? t.textSecondary : "#9090b8"; font.pixelSize: t ? t.fontSizeMD : 13 }
-        MouseArea {
-            id: gbMouse; anchors.fill: parent; hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor; onClicked: ghostBtn.clicked()
-        }
-    }
-
     component StyledCombo: ComboBox {
         id: styledCombo
         Material.theme: Material.Dark
         implicitHeight: 36
         background: Rectangle {
-            color: styledCombo.popup.visible ? (t ? t.bg4 : "#2a2a3a") : (styledCombo.hovered ? (t ? t.bgHover : "#32324a") : (t ? t.bg4 : "#22222f"))
-            border.color: styledCombo.popup.visible ? (t ? t.accent : "#7c6cf8") : (t ? t.border2 : "#3d3d55")
+            color: styledCombo.popup.visible ? Theme.bg4 : (styledCombo.hovered ? Theme.bgHover : Theme.bg4)
+            border.color: styledCombo.popup.visible ? Theme.accent : Theme.border2
             border.width: 1; radius: 8
-            Behavior on color { ColorAnimation { duration: t ? t.animFast : 130 } }
-            Behavior on border.color { ColorAnimation { duration: t ? t.animFast : 130 } }
+            Behavior on color { ColorAnimation { duration: Theme.animFast } }
+            Behavior on border.color { ColorAnimation { duration: Theme.animFast } }
         }
         contentItem: Text {
             leftPadding: 12; rightPadding: styledCombo.indicator.width + 8
-            text: styledCombo.displayText; color: t ? t.textPrimary : "#f0f0ff"
-            font.pixelSize: t ? t.fontSizeMD : 13; verticalAlignment: Text.AlignVCenter
+            text: styledCombo.displayText; color: Theme.textPrimary
+            font.pixelSize: Theme.fontSizeMD; verticalAlignment: Text.AlignVCenter
         }
         indicator: Text {
             x: styledCombo.width - width - 10; y: (styledCombo.height - height) / 2
-            text: "▾"; color: t ? t.textSecondary : "#9090b8"; font.pixelSize: 11
+            text: "▾"; color: Theme.textSecondary; font.pixelSize: 11
             rotation: styledCombo.popup.visible ? 180 : 0
             Behavior on rotation { NumberAnimation { duration: 150 } }
         }
@@ -150,8 +292,8 @@ Item {
             y: styledCombo.height + 4; width: styledCombo.width
             implicitHeight: contentItem.implicitHeight; padding: 4
             background: Rectangle {
-                color: t ? t.bg3 : "#22222f"; border.color: t ? t.border2 : "#3d3d55"
-                border.width: 1; radius: t ? t.radiusMD : 10
+                color: Theme.bg3; border.color: Theme.border2
+                border.width: 1; radius: Theme.radiusMD
             }
             contentItem: ListView {
                 clip: true; implicitHeight: Math.min(contentHeight, 280)
@@ -163,12 +305,12 @@ Item {
             width: styledCombo.width - 8
             highlighted: styledCombo.highlightedIndex === index
             contentItem: Text {
-                text: modelData; font.pixelSize: t ? t.fontSizeMD : 13; leftPadding: 8
-                color: highlighted ? "white" : (t ? t.textSecondary : "#9090b8")
+                text: modelData; font.pixelSize: Theme.fontSizeMD; leftPadding: 8
+                color: highlighted ? Theme.textPrimary : Theme.textSecondary
                 verticalAlignment: Text.AlignVCenter
             }
             background: Rectangle {
-                color: highlighted ? (t ? t.accentGlow : "#1c1c30") : "transparent"; radius: t ? t.radiusSM : 6
+                color: highlighted ? Theme.accentGlow : "transparent"; radius: Theme.radiusSM
             }
         }
     }
@@ -179,23 +321,23 @@ Item {
         property string desc: ""
         property bool checked: false
         signal toggled(bool val)
-        spacing: t ? t.spaceMD : 12; Layout.fillWidth: true
+        spacing: Theme.spaceMD; Layout.fillWidth: true
         ColumnLayout {
             Layout.fillWidth: true; spacing: 1
-            Text { text: toggleRowComp.label; font.pixelSize: t ? t.fontSizeMD : 13; color: t ? t.textPrimary : "#f0f0ff" }
-            Text { text: toggleRowComp.desc; font.pixelSize: 11; color: t ? t.textSecondary : "#9090b8"; opacity: 0.85; visible: text.length > 0; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+            Text { text: toggleRowComp.label; font.pixelSize: Theme.fontSizeMD; font.weight: Font.Medium; color: Theme.textPrimary }
+            Text { text: toggleRowComp.desc; font.pixelSize: Theme.fontSizeSM; color: Theme.textSecondary; visible: text.length > 0; wrapMode: Text.WordWrap; Layout.fillWidth: true }
         }
         Rectangle {
             width: 42; height: 24; radius: 12
-            color: toggleRowComp.checked ? (t ? t.accent : "#7c6cf8") : (t ? t.bg4 : "#2a2a3a")
-            border.color: toggleRowComp.checked ? "transparent" : (t ? t.border2 : "#3d3d55"); border.width: 1
-            Behavior on color { ColorAnimation { duration: t ? t.animFast : 130 } }
+            color: toggleRowComp.checked ? Theme.accent : Theme.bg4
+            border.color: toggleRowComp.checked ? "transparent" : Theme.border2; border.width: 1
+            Behavior on color { ColorAnimation { duration: Theme.animFast } }
             Rectangle {
                 width: 18; height: 18; radius: 9; anchors.verticalCenter: parent.verticalCenter
                 x: toggleRowComp.checked ? parent.width - width - 3 : 3
-                color: toggleRowComp.checked ? "white" : (t ? t.textMuted : "#55556a")
-                Behavior on x     { NumberAnimation { duration: t ? t.animFast : 130; easing.type: Easing.OutQuad } }
-                Behavior on color { ColorAnimation   { duration: t ? t.animFast : 130 } }
+                color: toggleRowComp.checked ? Theme.white : Theme.textMuted
+                Behavior on x     { NumberAnimation { duration: Theme.animFast; easing.type: Easing.OutQuad } }
+                Behavior on color { ColorAnimation   { duration: Theme.animFast } }
             }
             MouseArea {
                 anchors.fill: parent; cursorShape: Qt.PointingHandCursor
@@ -205,219 +347,208 @@ Item {
     }
 
     // =========================================================
-    // HOME TAB
+    // LAYOUT BUILDING BLOCKS (shared design language with RenLocalizer)
     // =========================================================
-    ScrollView {
-        id: scrollView
-        anchors.fill: parent
-        contentWidth: availableWidth
-        clip: true
 
-        ColumnLayout {
-            width: scrollView.availableWidth
-            spacing: 0
+    // A row of the form: its label sits on a rail at the left.
+    component FieldRow: RowLayout {
+        id: fieldRow
+        property string label: ""
+        default property alias content: fieldBody.data
+        Layout.fillWidth: true
+        spacing: 0
+        Label {
+            text: fieldRow.label
+            color: Theme.txt2; font.pixelSize: 13
+            Layout.preferredWidth: root.wide ? 112 : 96
+            Layout.alignment: Qt.AlignTop
+            topPadding: 5
+            elide: Text.ElideRight
+        }
+        ColumnLayout { id: fieldBody; Layout.fillWidth: true; spacing: 10 }
+    }
 
-            // --- Header ---
-            Rectangle {
-                Layout.fillWidth: true; implicitHeight: 68
-                color: t ? t.bg2 : "#1a1a24"
-                Rectangle { width: parent.width; height: 1; anchors.bottom: parent.bottom; color: t ? t.border1 : "#2e2e3e" }
-                RowLayout {
-                    anchors { fill: parent; leftMargin: 28; rightMargin: 28 }
-                    spacing: t ? t.spaceMD : 12
-                    ColumnLayout {
-                        spacing: 2
-                        Text { text: localeManager.strings.home.header_title; font.pixelSize: 20; font.bold: true; color: t ? t.textPrimary : "#f0f0ff" }
-                        Text { text: localeManager.strings.home.header_subtitle; font.pixelSize: t ? t.fontSizeSM : 12; color: t ? t.textMuted : "#55556a" }
+    component Hairline: Rectangle { Layout.fillWidth: true; implicitHeight: 1; color: Theme.cardBorder }
+
+    // A quiet button: outline, no fill until hovered.
+    component QuietButton: Button {
+        id: quiet
+        property string glyph: ""
+        implicitHeight: 34
+        topInset: 0; bottomInset: 0; leftInset: 0; rightInset: 0
+        leftPadding: 12; rightPadding: 12; topPadding: 0; bottomPadding: 0
+        opacity: enabled ? 1.0 : 0.45
+        background: Rectangle {
+            radius: Theme.radiusControl
+            color: quiet.down ? Theme.cardHover : (quiet.hovered ? Theme.surfaceSubtle : "transparent")
+            border.color: quiet.visualFocus ? Theme.accent : Theme.borderControl
+            border.width: 1
+        }
+        contentItem: IconLabel {
+            glyph: quiet.glyph
+            text: quiet.text
+            color: Theme.txt; iconColor: Theme.txt2
+            font.pixelSize: 13
+        }
+    }
+
+    // Small text choices under a language ("Recent"-style shortcuts).
+    component QuickPick: Label {
+        property bool current: false
+        signal picked()
+        font.pixelSize: 12
+        color: current ? Theme.txt : (pickHover.hovered ? Theme.txt : Theme.txtDim)
+        font.weight: current ? Font.DemiBold : Font.Normal
+        HoverHandler { id: pickHover; cursorShape: Qt.PointingHandCursor }
+        TapHandler { onTapped: parent.picked() }
+    }
+
+    // The language as the one loud element: a large name that opens a searchable list.
+    component LangPicker: ColumnLayout {
+        id: picker
+        property var names: []
+        property var codes: []
+        property string current: ""
+        property var quick: []          // [[code, label], ...]
+        signal picked(string code)
+        readonly property int currentIndex: Math.max(0, codes.indexOf(current))
+        Layout.fillWidth: true
+        Layout.preferredWidth: 100
+        Layout.minimumWidth: 0
+        spacing: 6
+
+        Button {
+            id: trigger
+            objectName: "langTrigger"
+            Layout.fillWidth: true
+            implicitHeight: 40
+            topInset: 0; bottomInset: 0; leftInset: 0; rightInset: 0
+            leftPadding: 0; rightPadding: 0; topPadding: 0; bottomPadding: 0
+            enabled: !appBackend.isRunning
+            Accessible.name: picker.names[picker.currentIndex] || ""
+            onClicked: pickPopup.open()
+            background: Rectangle {
+                radius: Theme.radiusControl
+                color: "transparent"
+                border.color: trigger.visualFocus ? Theme.accent : "transparent"
+                border.width: 1
+            }
+            contentItem: RowLayout {
+                spacing: 8
+                Label {
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignLeft
+                    text: picker.names[picker.currentIndex] || ""
+                    font.pixelSize: 24; font.weight: Font.DemiBold
+                    color: trigger.enabled ? Theme.txt : Theme.txt2
+                    elide: Text.ElideRight
+                }
+                Text {
+                    text: "\u25BE"
+                    font.pixelSize: 12
+                    color: trigger.hovered ? Theme.txt : Theme.txtDim
+                    Layout.alignment: Qt.AlignVCenter
+                }
+            }
+
+            Popup {
+                id: pickPopup
+                y: trigger.height + 6
+                width: 300
+                height: Math.min(380, searchBox.implicitHeight + listView.contentHeight + 24)
+                padding: 8
+                closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+                property var filtered: []
+                function refilter() {
+                    var q = searchField.text.trim().toLowerCase()
+                    var out = []
+                    for (var i = 0; i < picker.names.length; i++) {
+                        if (q === "" || picker.names[i].toLowerCase().indexOf(q) >= 0 || picker.codes[i].toLowerCase().indexOf(q) >= 0)
+                            out.push({ name: picker.names[i], code: picker.codes[i] })
                     }
-                    Item { Layout.fillWidth: true }
+                    filtered = out
+                }
+                onAboutToShow: { searchField.text = ""; refilter() }
+                onOpened: searchField.forceActiveFocus()
+                background: Rectangle { color: Theme.card; radius: Theme.radiusCard; border.color: Theme.borderControl; border.width: 1 }
+                contentItem: ColumnLayout {
+                    spacing: 6
                     Rectangle {
-                        visible: appBackend.isRunning
-                        implicitWidth: 110; implicitHeight: 28; radius: t ? t.radiusLG : 14
-                        color: Qt.rgba(74, 222, 128, 0.12)
-                        border.color: Qt.rgba(74, 222, 128, 0.35); border.width: 1
-                        RowLayout {
-                            anchors.centerIn: parent; spacing: 6
-                            Rectangle {
-                                width: 7; height: 7; radius: 3.5; color: t ? t.success : "#4ade80"
-                                SequentialAnimation on opacity {
-                                    loops: Animation.Infinite
-                                    NumberAnimation { to: 0.2; duration: 800 }
-                                    NumberAnimation { to: 1.0; duration: 800 }
-                                }
+                        id: searchBox
+                        Layout.fillWidth: true
+                        implicitHeight: 34; radius: Theme.radiusControl
+                        color: Theme.input
+                        border.color: searchField.activeFocus ? Theme.accent : Theme.borderControl
+                        border.width: 1
+                        TextField {
+                            id: searchField
+                            anchors.fill: parent
+                            leftPadding: 10; rightPadding: 10; topPadding: 0; bottomPadding: 0
+                            verticalAlignment: TextInput.AlignVCenter
+                            font.pixelSize: 13; color: Theme.txt
+                            selectByMouse: true
+                            background: Item {}
+                            onTextChanged: pickPopup.refilter()
+                            Label {
+                                anchors.left: parent.left; anchors.leftMargin: 10
+                                anchors.verticalCenter: parent.verticalCenter
+                                visible: searchField.text.length === 0
+                                text: localeManager.strings.home.lang_search_placeholder
+                                color: Theme.txtDim; font.pixelSize: 13
                             }
-                            Text { text: localeManager.strings.home.translating_badge; color: t ? t.success : "#4ade80"; font.pixelSize: t ? t.fontSizeSM : 12 }
+                        }
+                    }
+                    ListView {
+                        id: listView
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        clip: true
+                        model: pickPopup.filtered
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                        delegate: ItemDelegate {
+                            id: langRow
+                            width: ListView.view.width
+                            implicitHeight: 32
+                            topInset: 0; bottomInset: 0
+                            highlighted: modelData.code === picker.current
+                            onClicked: { pickPopup.close(); picker.picked(modelData.code) }
+                            background: Rectangle {
+                                radius: Theme.radiusControl
+                                color: langRow.highlighted ? Theme.cardHover : (langRow.hovered ? Theme.overlayHover : "transparent")
+                            }
+                            contentItem: RowLayout {
+                                spacing: 8
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: modelData.name
+                                    font.pixelSize: 13; font.weight: langRow.highlighted ? Font.DemiBold : Font.Normal
+                                    color: Theme.txt; elide: Text.ElideRight
+                                }
+                                Label { text: modelData.code; font.pixelSize: 11; color: Theme.txtDim }
+                            }
                         }
                     }
                 }
             }
+        }
 
-            ColumnLayout {
-                Layout.fillWidth: true
-                Layout.margins: 28
-                spacing: 18
-
-                // --- DROP ZONE & PROJECT CARD ---
-                AppCard {
-                    id: dropCard
-                    Layout.fillWidth: true
-                    implicitHeight: appBackend.projectPath ? 120 : 104
-                    property bool dropActive: false
-
-                    Rectangle {
-                        anchors.fill: parent; radius: parent.radius
-                        color: dropCard.dropActive ? Qt.rgba(124, 108, 248, 0.08) : "transparent"
-                        border.color: dropCard.dropActive ? (t ? t.accent : "#7c6cf8") : "transparent"
-                        border.width: dropCard.dropActive ? 2 : 0
-                        Behavior on color { ColorAnimation { duration: t ? t.animFast : 130 } }
-                    }
-                    DropArea {
-                        anchors.fill: parent
-                        onEntered: dropCard.dropActive = true
-                        onExited:  dropCard.dropActive = false
-                        onDropped: {
-                            dropCard.dropActive = false
-                            if (drop.hasUrls) {
-                                appBackend.setProjectPath(drop.urls[0].toString())
-                            }
-                        }
-                    }
-                    RowLayout {
-                        anchors { fill: parent; margins: 20 }
-                        spacing: 18
-
-                        // Status / Engine Icon
-                        Rectangle {
-                            width: 52; height: 52; radius: 14
-                            color: appBackend.projectPath ? Qt.rgba(124, 108, 248, 0.16) : Qt.rgba(255,255,255,0.04)
-                            border.color: appBackend.projectPath ? Qt.rgba(124, 108, 248, 0.4) : (t ? t.border1 : "#2e2e3e")
-                            border.width: 1
-                            Behavior on color { ColorAnimation { duration: t ? t.animMedium : 220 } }
-                            Text {
-                                anchors.centerIn: parent
-                                text: appBackend.projectPath ? (appBackend.detectedEngine.length > 0 ? "🎮" : "📁") : "📂"
-                                font.pixelSize: 22
-                            }
-                        }
-
-                        // Project Info
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 4
-
-                            RowLayout {
-                                spacing: 8
-                                Text {
-                                    text: appBackend.projectPath ? appBackend.projectPath.split(/[/\\]/).pop() : localeManager.strings.home.drop_zone_title
-                                    font.pixelSize: t ? t.fontSizeLG : 15
-                                    font.bold: true
-                                    color: t ? t.textPrimary : "#f0f0ff"
-                                    elide: Text.ElideMiddle
-                                }
-
-                                // Engine badge
-                                Rectangle {
-                                    visible: appBackend.projectPath.length > 0 && appBackend.detectedEngine.length > 0
-                                    implicitHeight: 22
-                                    implicitWidth: engineBadgeText.implicitWidth + 14
-                                    radius: 11
-                                    color: Qt.rgba(124, 108, 248, 0.18)
-                                    border.color: Qt.rgba(124, 108, 248, 0.4)
-                                    border.width: 1
-
-                                    Text {
-                                        id: engineBadgeText
-                                        anchors.centerIn: parent
-                                        text: appBackend.detectedEngine
-                                        font.pixelSize: 11
-                                        font.bold: true
-                                        color: t ? t.accentLight : "#a89bf9"
-                                    }
-                                }
-                            }
-
-                            Text {
-                                text: appBackend.projectPath ? appBackend.projectPath : localeManager.strings.home.drop_zone_subtitle
-                                font.pixelSize: t ? t.fontSizeSM : 12
-                                color: t ? t.textMuted : "#55556a"
-                                elide: Text.ElideMiddle
-                                Layout.fillWidth: true
-                            }
-                        }
-
-                        // Action Buttons
-                        RowLayout {
-                            spacing: 8
-
-                            // Open folder button
-                            Rectangle {
-                                visible: appBackend.projectPath.length > 0
-                                width: 36; height: 36; radius: 8
-                                color: ofMouse.containsMouse ? (t ? t.bgHover : "#32324a") : (t ? t.bg4 : "#2a2a3a")
-                                border.color: t ? t.border2 : "#3d3d55"; border.width: 1
-                                Text { anchors.centerIn: parent; text: "📂"; font.pixelSize: 14 }
-                                MouseArea {
-                                    id: ofMouse; anchors.fill: parent; hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: appBackend.openProjectFolder()
-                                }
-                                ToolTip.visible: ofMouse.containsMouse
-                                ToolTip.text: localeManager.strings.home.project_open_folder
-                                ToolTip.delay: 350
-                            }
-
-                            // Copy path button
-                            Rectangle {
-                                visible: appBackend.projectPath.length > 0
-                                width: 36; height: 36; radius: 8
-                                color: cpMouse.containsMouse ? (t ? t.bgHover : "#32324a") : (t ? t.bg4 : "#2a2a3a")
-                                border.color: t ? t.border2 : "#3d3d55"; border.width: 1
-                                Text { anchors.centerIn: parent; text: "📋"; font.pixelSize: 13 }
-                                MouseArea {
-                                    id: cpMouse; anchors.fill: parent; hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        appBackend.copyToClipboard(appBackend.projectPath)
-                                        toast.show("info", localeManager.strings.console.copied_label, appBackend.projectPath)
-                                    }
-                                }
-                                ToolTip.visible: cpMouse.containsMouse
-                                ToolTip.text: localeManager.strings.home.project_copy_path
-                                ToolTip.delay: 350
-                            }
-
-                            // Clear button
-                            Rectangle {
-                                visible: appBackend.projectPath.length > 0
-                                width: 36; height: 36; radius: 8
-                                color: clMouse.containsMouse ? Qt.rgba(248, 113, 113, 0.15) : (t ? t.bg4 : "#2a2a3a")
-                                border.color: clMouse.containsMouse ? (t ? t.danger : "#f87171") : (t ? t.border2 : "#3d3d55"); border.width: 1
-                                Text { anchors.centerIn: parent; text: "✕"; font.pixelSize: 12; color: clMouse.containsMouse ? (t ? t.danger : "#f87171") : (t ? t.textSecondary : "#9090b8") }
-                                MouseArea {
-                                    id: clMouse; anchors.fill: parent; hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: appBackend.clearProjectPath()
-                                }
-                                ToolTip.visible: clMouse.containsMouse
-                                ToolTip.text: localeManager.strings.home.project_clear_button
-                                ToolTip.delay: 350
-                            }
-
-                            GhostButton {
-                                label: localeManager.strings.home.browse_button
-                                implicitWidth: 92
-                                onClicked: appBackend.selectProjectDirectory()
-                            }
-                        }
-                    }
+        Row {
+            spacing: 14
+            Layout.leftMargin: 2
+            Repeater {
+                model: picker.quick
+                QuickPick {
+                    text: modelData[1]
+                    current: picker.current === modelData[0]
+                    onPicked: if (!appBackend.isRunning) picker.picked(modelData[0])
                 }
+            }
+        }
+    }
 
-                // --- LANGUAGE & ENGINE CARD ---
-                AppCard {
-                    id: langCard
-                    Layout.fillWidth: true
-                    implicitHeight: langCardCol.implicitHeight + 36
-
+    // Names and codes of the translation languages and the engines, shared by the rows below.
+    QtObject {
+        id: langCard
                     // Full language list: display name → language code
                     property var langNames: [
                         "Auto Detect","Afrikaans","Albanian","Amharic","Arabic","Armenian","Assamese",
@@ -456,15 +587,17 @@ Item {
 
                     // Engine info: id, display name, icon, description
                     property var engineDefs: [
-                        { id: "google",         name: "Google Translate",   icon: "🌐", desc: localeManager.strings.home.engine_desc_google },
-                        { id: "lingva",         name: "Lingva",             icon: "🔄", desc: localeManager.strings.home.engine_desc_lingva },
-                        { id: "deepl",          name: "DeepL",              icon: "🎯", desc: localeManager.strings.home.engine_desc_deepl },
-                        { id: "openai",         name: "OpenAI / ChatGPT",   icon: "🤖", desc: localeManager.strings.home.engine_desc_openai },
-                        { id: "deepseek",       name: "DeepSeek",           icon: "🐳", desc: localeManager.strings.home.engine_desc_deepseek },
-                        { id: "gemini",         name: "Google Gemini",      icon: "✨", desc: localeManager.strings.home.engine_desc_gemini },
-                        { id: "local_llm",      name: "Local LLM (Ollama)", icon: "🦙", desc: localeManager.strings.home.engine_desc_local_llm },
-                        { id: "hy_mt2",         name: "Hy-MT2 (Local)",     icon: "🈯", desc: localeManager.strings.home.engine_desc_local_llm },
-                        { id: "libretranslate", name: "LibreTranslate",     icon: "🔓", desc: localeManager.strings.home.engine_desc_libretranslate },
+                        { id: "google",         name: "Google Translate",   icon: Icons.globe, desc: localeManager.strings.home.engine_desc_google },
+                        { id: "lingva",         name: "Lingva",             icon: Icons.refreshCw, desc: localeManager.strings.home.engine_desc_lingva },
+                        { id: "deepl",          name: "DeepL",              icon: Icons.target, desc: localeManager.strings.home.engine_desc_deepl },
+                        { id: "openai",         name: "OpenAI / ChatGPT",   icon: Icons.bot, desc: localeManager.strings.home.engine_desc_openai },
+                        { id: "deepseek",       name: "DeepSeek",           icon: Icons.brain, desc: localeManager.strings.home.engine_desc_deepseek },
+                        { id: "openrouter",     name: "OpenRouter",         icon: Icons.link, desc: localeManager.strings.home.engine_desc_openrouter },
+                        { id: "nvidia",         name: "NVIDIA Riva",        icon: Icons.languages, desc: localeManager.strings.home.engine_desc_nvidia },
+                        { id: "gemini",         name: "Google Gemini",      icon: Icons.sparkles, desc: localeManager.strings.home.engine_desc_gemini },
+                        { id: "local_llm",      name: "Local LLM (Ollama)", icon: Icons.monitor, desc: localeManager.strings.home.engine_desc_local_llm },
+                        { id: "hy_mt2",         name: "Hy-MT2 (Local)",     icon: Icons.languages, desc: localeManager.strings.home.engine_desc_local_llm },
+                        { id: "libretranslate", name: "LibreTranslate",     icon: Icons.link, desc: localeManager.strings.home.engine_desc_libretranslate },
                     ]
                     property var engineIds: engineDefs.map(function(e) { return e.id })
                     property var engineNames: engineDefs.map(function(e) { return e.name })
@@ -479,143 +612,369 @@ Item {
                             if (engineIds[i] === id) return i
                         return 0
                     }
+    }
 
-                    ColumnLayout {
-                        id: langCardCol
-                        anchors { fill: parent; margins: 18 }
-                        spacing: t ? t.spaceLG : 16
+    property bool dropActive: false
+    readonly property bool wide: root.width >= 880
+    readonly property bool hasProject: appBackend.projectPath.length > 0
+    readonly property string projectName: hasProject ? appBackend.projectPath.split(/[/\\]/).pop() : ""
+    function targetLangName() {
+        var i = langCard.targetLangCodes.indexOf(settingsBackend.targetLang)
+        return i >= 0 ? langCard.targetLangNames[i] : settingsBackend.targetLang
+    }
 
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: t ? t.spaceMD : 14
+    // The primary action and the live status, as a right-hand panel or (narrow windows) a bottom dock.
+    component RunPanel: Rectangle {
+        id: runPanel
+        property bool docked: false
+        color: Theme.surfaceSubtle
+        implicitWidth: docked ? 0 : 300
+        implicitHeight: docked ? runGrid.implicitHeight + 28 : 0
 
-                            // Engine selector
-                            ColumnLayout {
-                                spacing: 6
-                                Layout.preferredWidth: 260
-                                SectionLabel { text: localeManager.strings.home.section_engine }
-                                StyledCombo {
-                                    id: engineCombo
-                                    Layout.fillWidth: true
-                                    model: langCard.engineNames
-                                    currentIndex: langCard.engineIdToIndex(settingsBackend.engine)
-                                    onActivated: (index) => { settingsBackend.engine = langCard.engineIds[index] }
-                                }
-                                // Engine description badge
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    implicitHeight: engDescTxt.implicitHeight + 8
-                                    radius: 6
-                                    color: Qt.rgba(255, 255, 255, 0.04)
-                                    border.color: t ? t.border1 : "#2e2e3e"
-                                    border.width: 1
-                                    RowLayout {
-                                        anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
-                                        Text {
-                                            id: engDescTxt
-                                            text: langCard.engineDefs[engineCombo.currentIndex].icon + "  "
-                                                  + langCard.engineDefs[engineCombo.currentIndex].desc
-                                                  + (langCard.engineDefs[engineCombo.currentIndex].wip ? localeManager.strings.home.engine_wip_suffix : "")
-                                            font.pixelSize: 11
-                                            color: t ? t.textSecondary : "#9090b8"
-                                            elide: Text.ElideRight
-                                            Layout.fillWidth: true
-                                        }
-                                    }
+        Rectangle {
+            color: Theme.cardBorder
+            width: runPanel.docked ? parent.width : 1
+            height: runPanel.docked ? 1 : parent.height
+            x: 0; y: 0
+        }
+
+        GridLayout {
+            id: runGrid
+            x: runPanel.docked ? 28 : 24
+            y: runPanel.docked ? 14 : 28
+            width: parent.width - 2 * x
+            columns: runPanel.docked ? 2 : 1
+            columnSpacing: 24
+            rowSpacing: 18
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignTop
+                spacing: 4
+                Label {
+                    Layout.fillWidth: true
+                    text: appBackend.isStopping ? localeManager.strings.home.stopping_status
+                          : (appBackend.isRunning ? appBackend.stageText
+                             : (root.hasProject ? localeManager.strings.home.ready_title : localeManager.strings.home.select_game_hint))
+                    font.pixelSize: 16; font.weight: Font.DemiBold
+                    color: appBackend.isStopping ? Theme.warning : Theme.txt
+                    elide: Text.ElideRight
+                }
+                Label {
+                    Layout.fillWidth: true
+                    visible: !appBackend.isRunning && root.hasProject
+                    text: langCard.engineNames[engineCombo.currentIndex] + "  \u2192  " + root.targetLangName()
+                    color: Theme.txt2; font.pixelSize: 12; elide: Text.ElideRight
+                }
+                ShimmerProgressBar {
+                    Layout.topMargin: 10
+                    themeObj: root.t
+                    visible: appBackend.isRunning || appBackend.progressTotal > 0
+                    isIndeterminate: appBackend.isRunning && appBackend.progressTotal === 0
+                    showLoadingLight: appBackend.isRunning && (appBackend.stageText.toLowerCase() === "validating" || appBackend.stageText.toLowerCase() === "parsing")
+                    value: appBackend.progressTotal > 0 ? (appBackend.progressCurrent / appBackend.progressTotal) : 0.0
+                    statusText: appBackend.isStopping
+                        ? localeManager.strings.home.stopping_status
+                        : appBackend.isRunning && appBackend.progressTotal === 0
+                        ? (appBackend.stageText.toLowerCase() === "saving"
+                            ? localeManager.strings.home.saving_files
+                            : (localeManager.strings.home.preparing_translation || "Preparing translation..."))
+                        : (appBackend.isRunning && appBackend.stageText.toLowerCase() === "parsing"
+                            ? (localeManager.strings.home.parsing_files || "Parsing files") + "... " + appBackend.progressCurrent + "/" + appBackend.progressTotal
+                            : appBackend.progressText)
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    visible: appBackend.isRunning && appBackend.progressTotal > 0 && appBackend.stageText.toLowerCase() === "translating"
+                    Text {
+                        text: (localeManager.strings.home.progress_speed || "Speed") + ": " + appBackend.translationSpeed.toFixed(1) + " " + (localeManager.strings.home.progress_items_per_second || "texts/s")
+                        font.pixelSize: 11; color: Theme.textSecondary
+                    }
+                    Item { Layout.fillWidth: true }
+                    Text {
+                        text: (localeManager.strings.home.progress_remaining || "Time remaining") + ": " + root.formatRemaining(appBackend.remainingSeconds)
+                        font.pixelSize: 11; color: Theme.textSecondary
+                    }
+                }
+            }
+
+            AccentButton {
+                Layout.fillWidth: !runPanel.docked
+                Layout.preferredWidth: runPanel.docked ? 220 : -1
+                Layout.preferredHeight: 46
+                Layout.alignment: Qt.AlignTop
+                danger: appBackend.isRunning
+                label: appBackend.isStopping
+                       ? localeManager.strings.home.stopping_button
+                       : (appBackend.isRunning ? localeManager.strings.home.stop_translation_button : localeManager.strings.home.start_translation_button)
+                // While stopping the button is disabled so a second click cannot be mistaken for a hang.
+                enabled_: appBackend.isRunning ? !appBackend.isStopping : appBackend.projectPath.length > 0
+                onClicked: appBackend.isRunning ? appBackend.stopPipeline() : appBackend.startPipeline()
+            }
+
+            Label {
+                Layout.fillWidth: true
+                Layout.columnSpan: runPanel.docked ? 2 : 1
+                visible: !runPanel.docked
+                text: (settingsBackend.mvMzPatchMode && appBackend.isMvMzProject)
+                      ? (localeManager.strings.home.patch_run_note || localeManager.strings.home.run_note)
+                      : localeManager.strings.home.run_note
+                color: Theme.txtDim; font.pixelSize: 12; wrapMode: Text.WordWrap
+            }
+        }
+    }
+
+    // =========================================================
+    // HOME TAB
+    // =========================================================
+    // Drop a game folder or .exe anywhere on the page.
+    DropArea {
+        anchors.fill: parent
+        onEntered: root.dropActive = true
+        onExited: root.dropActive = false
+        onDropped: (drop) => {
+            root.dropActive = false
+            if (drop.hasUrls) appBackend.setProjectPath(drop.urls[0].toString())
+        }
+    }
+
+    GridLayout {
+        anchors.fill: parent
+        columns: root.wide ? 2 : 1
+        rowSpacing: 0
+        columnSpacing: 0
+
+        ScrollView {
+            id: setupScroll
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            contentWidth: availableWidth
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+            ColumnLayout {
+                id: setupCol
+                x: root.wide ? 44 : 28
+                width: Math.min(setupScroll.availableWidth - 2 * x, 780)
+                spacing: root.wide ? 24 : 18
+
+                Item { implicitHeight: root.wide ? 14 : 6 }
+
+                Label {
+                    visible: !root.hasProject
+                    Layout.fillWidth: true
+                    text: localeManager.strings.home.empty_title
+                    font.pixelSize: 24; font.weight: Font.DemiBold; color: Theme.txt
+                    wrapMode: Text.WordWrap
+                }
+
+                // ── Game ─────────────────────────────────────────────
+                FieldRow {
+                    id: gameRow
+                    label: localeManager.strings.home.row_game
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 10
+                        visible: root.hasProject
+                        Label {
+                            text: root.projectName
+                            font.pixelSize: 20; font.weight: Font.DemiBold; color: Theme.txt
+                            elide: Text.ElideMiddle
+                            Layout.maximumWidth: 420
+                        }
+                        Rectangle {
+                            visible: appBackend.detectedEngine.length > 0
+                            implicitHeight: 22
+                            implicitWidth: engineChipText.implicitWidth + 16
+                            radius: Theme.radiusBadge
+                            color: Theme.surfaceControl
+                            border.color: Theme.borderControl; border.width: 1
+                            Label {
+                                id: engineChipText
+                                anchors.centerIn: parent
+                                text: appBackend.detectedEngine
+                                font.pixelSize: 11; font.weight: Font.DemiBold; color: Theme.txt2
+                            }
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        visible: root.hasProject
+                        text: appBackend.projectPath
+                        color: Theme.txtDim; font.pixelSize: 12; elide: Text.ElideMiddle
+                    }
+                    Label {
+                        Layout.fillWidth: true
+                        visible: !root.hasProject
+                        text: localeManager.strings.home.drop_zone_subtitle
+                        color: root.dropActive ? Theme.accentHover : Theme.txt2
+                        font.pixelSize: 13; wrapMode: Text.WordWrap
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        QuietButton {
+                            glyph: Icons.folderOpen
+                            enabled: !appBackend.isRunning
+                            text: localeManager.strings.home.browse_button
+                            onClicked: appBackend.selectProjectDirectory()
+                        }
+                        QuietButton {
+                            visible: root.hasProject
+                            glyph: Icons.folder
+                            implicitWidth: 34; leftPadding: 0; rightPadding: 0
+                            Accessible.name: localeManager.strings.home.project_open_folder
+                            ToolTip.visible: hovered; ToolTip.delay: 350
+                            ToolTip.text: localeManager.strings.home.project_open_folder
+                            onClicked: appBackend.openProjectFolder()
+                        }
+                        QuietButton {
+                            visible: root.hasProject
+                            glyph: Icons.clipboardCopy
+                            implicitWidth: 34; leftPadding: 0; rightPadding: 0
+                            Accessible.name: localeManager.strings.home.project_copy_path
+                            ToolTip.visible: hovered; ToolTip.delay: 350
+                            ToolTip.text: localeManager.strings.home.project_copy_path
+                            onClicked: {
+                                appBackend.copyToClipboard(appBackend.projectPath)
+                                toast.show("info", localeManager.strings.console.copied_label, appBackend.projectPath)
+                            }
+                        }
+                        QuietButton {
+                            visible: root.hasProject
+                            enabled: !appBackend.isRunning
+                            glyph: Icons.x
+                            implicitWidth: 34; leftPadding: 0; rightPadding: 0
+                            Accessible.name: localeManager.strings.home.project_clear_button
+                            ToolTip.visible: hovered; ToolTip.delay: 350
+                            ToolTip.text: localeManager.strings.home.project_clear_button
+                            onClicked: appBackend.clearProjectPath()
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                }
+
+                Hairline {}
+
+                // ── Languages ────────────────────────────────────────
+                FieldRow {
+                    label: localeManager.strings.home.row_languages
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 12
+                        LangPicker {
+                            names: langCard.langNames
+                            codes: langCard.langCodes
+                            current: settingsBackend.sourceLang
+                            quick: [["auto", "Auto"], ["ja", "JA"], ["en", "EN"], ["zh-CN", "ZH"], ["ko", "KO"]]
+                            onPicked: (code) => { settingsBackend.sourceLang = code }
+                        }
+
+                        // Swap the two languages
+                        Button {
+                            id: swapBtn
+                            implicitWidth: 36; implicitHeight: 36
+                            Layout.alignment: Qt.AlignTop
+                            Layout.topMargin: 2
+                            topInset: 0; bottomInset: 0; leftInset: 0; rightInset: 0
+                            padding: 0
+                            enabled: !appBackend.isRunning
+                            Accessible.name: localeManager.strings.home.swap_languages
+                            ToolTip.visible: hovered; ToolTip.delay: 300
+                            ToolTip.text: localeManager.strings.home.swap_languages
+                            onClicked: {
+                                var src = settingsBackend.sourceLang
+                                var tgt = settingsBackend.targetLang
+                                if (src !== "auto") {
+                                    settingsBackend.sourceLang = tgt
+                                    settingsBackend.targetLang = src
+                                } else {
+                                    settingsBackend.sourceLang = tgt
+                                    settingsBackend.targetLang = "en"
                                 }
                             }
-
-                            // Vertical divider
-                            Rectangle {
-                                Layout.preferredWidth: 1; Layout.fillHeight: true
-                                Layout.topMargin: 4; Layout.bottomMargin: 4
-                                color: t ? t.border1 : "#2e2e3e"
-                            }
-
-                            // Source lang
-                            ColumnLayout {
-                                spacing: 6; Layout.fillWidth: true
-                                SectionLabel { text: localeManager.strings.home.section_source_lang }
-                                StyledCombo {
-                                    id: sourceLangCombo
-                                    Layout.fillWidth: true
-                                    model: langCard.langNames
-                                    currentIndex: langCard.codeToIndex(langCard.langCodes, settingsBackend.sourceLang)
-                                    onActivated: (index) => { settingsBackend.sourceLang = langCard.langCodes[index] }
-                                }
-                            }
-
-                            // Swap Languages Button
-                            Rectangle {
-                                id: swapBtn
-                                implicitWidth: 36; implicitHeight: 36; radius: 18
-                                Layout.alignment: Qt.AlignBottom; Layout.bottomMargin: 1
-                                color: swapMouse.containsMouse ? (t ? t.bgHover : "#32324a") : (t ? t.bg4 : "#2a2a3a")
-                                border.color: swapMouse.containsMouse ? (t ? t.accent : "#7c6cf8") : (t ? t.border2 : "#3d3d55")
+                            background: Rectangle {
+                                radius: width / 2
+                                color: swapBtn.hovered ? Theme.surfaceHover : "transparent"
+                                border.color: swapBtn.visualFocus ? Theme.accent : Theme.borderControl
                                 border.width: 1
-                                Behavior on color { ColorAnimation { duration: 120 } }
-                                Behavior on border.color { ColorAnimation { duration: 120 } }
-
+                                Behavior on color { ColorAnimation { duration: Theme.animFast } }
+                            }
+                            contentItem: Item {
                                 Text {
                                     anchors.centerIn: parent
                                     text: "⇄"
                                     font.pixelSize: 16
-                                    font.bold: true
-                                    color: swapMouse.containsMouse ? (t ? t.accentLight : "#a89bf9") : (t ? t.textSecondary : "#9090b8")
-                                }
-                                MouseArea {
-                                    id: swapMouse; anchors.fill: parent; hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        var src = settingsBackend.sourceLang
-                                        var tgt = settingsBackend.targetLang
-                                        if (src !== "auto") {
-                                            settingsBackend.sourceLang = tgt
-                                            settingsBackend.targetLang = src
-                                        } else {
-                                            settingsBackend.sourceLang = tgt
-                                            settingsBackend.targetLang = "en"
-                                        }
-                                    }
-                                }
-                                ToolTip.visible: swapMouse.containsMouse
-                                ToolTip.text: localeManager.strings.home.swap_languages
-                                ToolTip.delay: 300
-                            }
-
-                            // Target lang
-                            ColumnLayout {
-                                spacing: 6; Layout.fillWidth: true
-                                SectionLabel { text: localeManager.strings.home.section_target_lang }
-                                StyledCombo {
-                                    id: targetLangCombo
-                                    Layout.fillWidth: true
-                                    model: langCard.targetLangNames
-                                    currentIndex: langCard.codeToIndex(langCard.targetLangCodes, settingsBackend.targetLang)
-                                    onActivated: (index) => { settingsBackend.targetLang = langCard.targetLangCodes[index] }
+                                    color: swapBtn.hovered ? Theme.txt : Theme.txt2
                                 }
                             }
                         }
 
+                        LangPicker {
+                            names: langCard.targetLangNames
+                            codes: langCard.targetLangCodes
+                            current: settingsBackend.targetLang
+                            quick: [["tr", "TR"], ["en", "EN"], ["de", "DE"], ["es", "ES"], ["ru", "RU"], ["fr", "FR"]]
+                            onPicked: (code) => { settingsBackend.targetLang = code }
+                        }
+                    }
+                }
+
+                Hairline {}
+
+                // ── Engine ───────────────────────────────────────────
+                FieldRow {
+                    label: localeManager.strings.home.row_engine
+
+                    StyledCombo {
+                        id: engineCombo
+                        Layout.fillWidth: true
+                        Layout.maximumWidth: 420
+                        enabled: !appBackend.isRunning
+                        model: langCard.engineNames
+                        currentIndex: langCard.engineIdToIndex(settingsBackend.engine)
+                        onActivated: (index) => { settingsBackend.engine = langCard.engineIds[index] }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 8
+                        Icon {
+                            glyph: langCard.engineDefs[engineCombo.currentIndex].icon
+                            size: 13; color: Theme.textSecondary
+                        }
+                        Text {
+                            text: langCard.engineDefs[engineCombo.currentIndex].desc
+                                  + (langCard.engineDefs[engineCombo.currentIndex].wip ? localeManager.strings.home.engine_wip_suffix : "")
+                            font.pixelSize: 12
+                            color: Theme.textSecondary
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                    }
+
                         // Dynamic Engine Configuration Panel (Visible if selected engine requires settings)
                         ColumnLayout {
                             Layout.fillWidth: true
-                            spacing: t ? t.spaceMD : 12
+                            spacing: Theme.spaceMD
                             visible: settingsBackend.engine !== "google" && settingsBackend.engine !== "lingva"
 
                             Rectangle {
                                 Layout.fillWidth: true
                                 height: 1
-                                color: t ? t.border1 : "#2e2e3e"
+                                color: Theme.border1
                             }
 
                             RowLayout {
                                 spacing: 6
                                 Text {
                                     text: I18n.format(localeManager.strings.home.engine_config_title, {name: langCard.engineDefs[engineCombo.currentIndex].name})
-                                    font.pixelSize: t ? t.fontSizeSM : 12
+                                    font.pixelSize: Theme.fontSizeSM
                                     font.bold: true
-                                    color: t ? t.accentLight : "#a89bf9"
+                                    color: Theme.accentLight
                                 }
                             }
 
@@ -642,7 +1001,7 @@ Item {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: t ? t.spaceMD : 12
+                                    spacing: Theme.spaceMD
                                     InputField {
                                         label: localeManager.strings.home.api_key_label
                                         text: settingsBackend.openaiApiKey
@@ -673,7 +1032,7 @@ Item {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: t ? t.spaceMD : 12
+                                    spacing: Theme.spaceMD
                                     InputField {
                                         label: localeManager.strings.home.deepseek_api_key_label
                                         text: settingsBackend.deepseekApiKey
@@ -696,6 +1055,46 @@ Item {
                                 }
                             }
 
+                            // OpenRouter Settings
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                visible: settingsBackend.engine === "openrouter"
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: Theme.spaceMD
+                                    InputField {
+                                        label: localeManager.strings.home.openrouter_api_key_label
+                                        text: settingsBackend.openrouterApiKey
+                                        placeholder: "sk-or-..."
+                                        isPassword: true
+                                        onEditingFinished: (newText) => { settingsBackend.openrouterApiKey = newText }
+                                    }
+                                    InputField {
+                                        label: localeManager.strings.home.model_name_label
+                                        text: settingsBackend.openrouterModel
+                                        placeholder: "deepseek/deepseek-chat"
+                                        onEditingFinished: (newText) => { settingsBackend.openrouterModel = newText }
+                                    }
+                                }
+                            }
+
+                            // NVIDIA Riva Settings
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 10
+                                visible: settingsBackend.engine === "nvidia"
+
+                                InputField {
+                                    label: localeManager.strings.home.nvidia_api_key_label
+                                    text: settingsBackend.nvidiaApiKey
+                                    placeholder: "nvapi-..."
+                                    isPassword: true
+                                    onEditingFinished: (newText) => { settingsBackend.nvidiaApiKey = newText }
+                                }
+                            }
+
                             // Gemini Settings
                             ColumnLayout {
                                 Layout.fillWidth: true
@@ -704,7 +1103,7 @@ Item {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: t ? t.spaceMD : 12
+                                    spacing: Theme.spaceMD
                                     InputField {
                                         label: localeManager.strings.home.gemini_api_key_label
                                         text: settingsBackend.geminiApiKey
@@ -730,7 +1129,7 @@ Item {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: t ? t.spaceMD : 12
+                                    spacing: Theme.spaceMD
                                     InputField {
                                         label: localeManager.strings.home.local_llm_base_url_label
                                         text: settingsBackend.hyMt2Url
@@ -748,17 +1147,17 @@ Item {
                                         onActivated: (index) => { settingsBackend.hyMt2Model = index > 0 ? settingsBackend.hyMt2Models[index - 1] : "" }
                                     }
                                     Button { text: "↻"; onClicked: settingsBackend.refreshHyMt2Models() }
-                                    Text { text: settingsBackend.hyMt2ModelStatus; color: t ? t.textSecondary : "#9090b8"; font.pixelSize: 11 }
+                                    Text { text: settingsBackend.hyMt2ModelStatus; color: Theme.textSecondary; font.pixelSize: 11 }
                                 }
                                 RowLayout {
                                     spacing: 10
-                                    Text { text: "Workers (1–8)"; color: t ? t.textPrimary : "#f0f0ff" }
+                                    Text { text: "Workers (1–8)"; color: Theme.textPrimary }
                                     Slider {
                                         from: 1; to: 8; stepSize: 1
                                         value: settingsBackend.hyMt2Workers
                                         onMoved: settingsBackend.hyMt2Workers = Math.round(value)
                                     }
-                                    Text { text: settingsBackend.hyMt2Workers; color: t ? t.accentLight : "#a89bf9" }
+                                    Text { text: settingsBackend.hyMt2Workers; color: Theme.accentLight }
                                 }
                                 InputField {
                                     label: localeManager.strings.home.hy_style_label || "Translation style"
@@ -768,7 +1167,7 @@ Item {
                                 }
                                 Text {
                                     text: localeManager.strings.home.hy_glossary_hint || "Manage terms in Data > Glossary"
-                                    color: t ? t.textSecondary : "#9090b8"
+                                    color: Theme.textSecondary
                                     font.pixelSize: 11
                                 }
                             }
@@ -781,7 +1180,7 @@ Item {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: t ? t.spaceMD : 12
+                                    spacing: Theme.spaceMD
                                     InputField {
                                         label: localeManager.strings.home.local_llm_base_url_label
                                         text: settingsBackend.localLlmUrl
@@ -805,7 +1204,7 @@ Item {
 
                                 RowLayout {
                                     Layout.fillWidth: true
-                                    spacing: t ? t.spaceMD : 12
+                                    spacing: Theme.spaceMD
                                     InputField {
                                         label: localeManager.strings.home.server_url_label
                                         text: settingsBackend.libretranslateUrl
@@ -822,157 +1221,83 @@ Item {
                                 }
                             }
                         }
+                }
 
-                        // --- plugins.js translation toggle ---
-                        Rectangle {
+                Hairline {}
+
+                // ── Options ──────────────────────────────────────────
+                FieldRow {
+                    label: localeManager.strings.home.row_options
+                    ToggleRow {
+                        enabled: !appBackend.isRunning
+                        label: localeManager.strings.home.patch_mode_label || "MV/MZ Runtime Patch Mode"
+                        desc: localeManager.strings.home.patch_mode_desc || ""
+                        checked: settingsBackend.mvMzPatchMode
+                        onToggled: (val) => { settingsBackend.mvMzPatchMode = val }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spaceMD
+                        visible: appBackend.patchInstalled
+                        ColumnLayout {
                             Layout.fillWidth: true
-                            height: 1
-                            color: t ? t.border1 : "#2e2e3e"
+                            spacing: 2
+                            Text {
+                                Layout.fillWidth: true
+                                text: I18n.format(
+                                    localeManager.strings.home.patch_installed_status,
+                                    { count: appBackend.patchFileCount, lang: appBackend.patchTargetLang }
+                                )
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                                color: Theme.statusSuccess
+                                elide: Text.ElideRight
+                            }
+                            Text {
+                                Layout.fillWidth: true
+                                visible: appBackend.patchStaleCount > 0
+                                text: I18n.format(
+                                    localeManager.strings.home.patch_stale_warning || "{count} original file(s) changed.",
+                                    { count: appBackend.patchStaleCount }
+                                )
+                                font.pixelSize: 11
+                                color: Theme.statusWarning
+                                wrapMode: Text.WordWrap
+                            }
                         }
-                        ToggleRow {
-                            label: localeManager.strings.home.translate_plugins_label
-                            desc: localeManager.strings.home.translate_plugins_desc
-                            checked: settingsBackend.translatePluginsJs
-                            onToggled: (val) => { settingsBackend.translatePluginsJs = val }
+                        QuietButton {
+                            glyph: Icons.trash2
+                            text: localeManager.strings.home.patch_uninstall_button || "Uninstall Patch"
+                            enabled: !appBackend.isRunning
+                            onClicked: appBackend.uninstallPatch()
                         }
+                    }
+                    Button {
+                        visible: appBackend.patchInstalled
+                        text: localeManager.strings.home.patch_diagnostics
+                        onClicked: patchDiagnostics.open()
+                    }
+                    ToggleRow {
+                        enabled: !appBackend.isRunning
+                        label: localeManager.strings.home.translate_plugins_label
+                        desc: localeManager.strings.home.translate_plugins_desc
+                        checked: settingsBackend.translatePluginsJs
+                        onToggled: (val) => { settingsBackend.translatePluginsJs = val }
                     }
                 }
 
-                // --- PRIMARY ACTION ROW ---
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 16
-
-                    AccentButton {
-                        Layout.preferredWidth: 360
-                        Layout.preferredHeight: 46
-                        label: appBackend.isRunning ? localeManager.strings.home.stop_translation_button : localeManager.strings.home.start_translation_button
-                        enabled_: appBackend.projectPath.length > 0
-                        onClicked: appBackend.isRunning ? appBackend.stopPipeline() : appBackend.startPipeline()
-                        SequentialAnimation on opacity {
-                            running: appBackend.isRunning; loops: Animation.Infinite
-                            NumberAnimation { to: 0.7; duration: 900; easing.type: Easing.InOutSine }
-                            NumberAnimation { to: 1.0; duration: 900; easing.type: Easing.InOutSine }
-                        }
-                    }
-
-                    Item { Layout.fillWidth: true }
-
-                    // Project Engine & State Badge
-                    Rectangle {
-                        visible: appBackend.projectPath.length > 0
-                        implicitHeight: 38
-                        implicitWidth: engineStatRow.implicitWidth + 24
-                        radius: 19
-                        color: t ? t.bg3 : "#22222f"
-                        border.color: t ? t.border1 : "#2e2e3e"
-                        border.width: 1
-
-                        RowLayout {
-                            id: engineStatRow
-                            anchors.centerIn: parent
-                            spacing: 10
-
-                            Text {
-                                text: appBackend.detectedEngine.length > 0 ? ("🎮 " + appBackend.detectedEngine) : "📁 Proje Hazır"
-                                font.pixelSize: t ? t.fontSizeSM : 12
-                                font.bold: true
-                                color: t ? t.accentLight : "#a89bf9"
-                            }
-                            Rectangle { width: 1; height: 14; color: t ? t.border2 : "#3d3d55" }
-                            Text {
-                                text: appBackend.stageText
-                                font.pixelSize: 11
-                                color: appBackend.isRunning ? (t ? t.success : "#4ade80") : (t ? t.textMuted : "#55556a")
-                            }
-                        }
-                    }
-                }
-
-                // --- PROGRESS CARD ---
-                AppCard {
-                    Layout.fillWidth: true
-                    implicitHeight: appBackend.isRunning || appBackend.progressTotal > 0 ? 132 : 76
-                    Behavior on implicitHeight { NumberAnimation { duration: 200; easing.type: Easing.OutQuad } }
-
-                    ColumnLayout {
-                        anchors { fill: parent; margins: 18 }
-                        spacing: t ? t.spaceMD : 12
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Text { text: localeManager.strings.home.progress_label; font.pixelSize: 14; font.bold: true; color: t ? t.textPrimary : "#f0f0ff" }
-                            Item { Layout.fillWidth: true }
-                            Rectangle {
-                                implicitHeight: 22; radius: 11
-                                implicitWidth: stageText.implicitWidth + 20
-                                color: appBackend.isRunning ? Qt.rgba(74, 222, 128, 0.15) : Qt.rgba(124, 108, 248, 0.12)
-                                border.color: appBackend.isRunning ? Qt.rgba(74, 222, 128, 0.4) : Qt.rgba(124, 108, 248, 0.3)
-                                border.width: 1
-                                Text {
-                                    id: stageText; anchors.centerIn: parent
-                                    text: appBackend.stageText; font.pixelSize: 11
-                                    font.bold: appBackend.isRunning
-                                    color: appBackend.isRunning ? (t ? t.success : "#4ade80") : (t ? t.accentLight : "#a89bf9")
-                                }
-                            }
-                        }
-
-                        ShimmerProgressBar {
-                            themeObj: t
-                            visible: appBackend.isRunning || appBackend.progressTotal > 0
-                            isIndeterminate: appBackend.isRunning && appBackend.progressTotal === 0
-                            showLoadingLight: appBackend.isRunning && (appBackend.stageText.toLowerCase() === "validating" || appBackend.stageText.toLowerCase() === "parsing")
-                            value: appBackend.progressTotal > 0 ? (appBackend.progressCurrent / appBackend.progressTotal) : 0.0
-                            statusText: appBackend.isRunning && appBackend.progressTotal === 0
-                                ? (localeManager.strings.home.preparing_translation || "Preparing translation...")
-                                : (appBackend.isRunning && appBackend.stageText.toLowerCase() === "parsing"
-                                    ? (localeManager.strings.home.parsing_files || "Parsing files") + "... " + appBackend.progressCurrent + "/" + appBackend.progressTotal
-                                    : appBackend.progressText)
-                        }
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            visible: appBackend.isRunning && appBackend.progressTotal > 0 && appBackend.stageText.toLowerCase() === "translating"
-                            Text {
-                                text: (localeManager.strings.home.progress_speed || "Speed") + ": " + appBackend.translationSpeed.toFixed(1) + " " + (localeManager.strings.home.progress_items_per_second || "texts/s")
-                                font.pixelSize: 11
-                                color: t ? t.textSecondary : "#9090b8"
-                            }
-                            Item { Layout.fillWidth: true }
-                            Text {
-                                text: (localeManager.strings.home.progress_remaining || "Time remaining") + ": " + root.formatRemaining(appBackend.remainingSeconds)
-                                font.pixelSize: 11
-                                color: t ? t.textSecondary : "#9090b8"
-                            }
-                        }
-
-                        // Compact idle message
-                        RowLayout {
-                            visible: !appBackend.isRunning && appBackend.progressTotal === 0
-                            spacing: 8
-                            Rectangle { width: 6; height: 6; radius: 3; color: t ? t.textMuted : "#55556a" }
-                            Text {
-                                text: appBackend.projectPath ? (appBackend.detectedEngine.length > 0 ? (appBackend.detectedEngine + " — " + appBackend.progressText) : appBackend.progressText) : localeManager.strings.home.drop_zone_title
-                                font.pixelSize: t ? t.fontSizeSM : 12
-                                color: t ? t.textMuted : "#55556a"
-                            }
-                        }
-                    }
-                }
-
-                AppCard {
-                    Layout.fillWidth: true
+                // ── Review (only when something needs a look) ────────
+                Hairline { visible: appBackend.qualityIssues.length > 0 }
+                FieldRow {
                     visible: appBackend.qualityIssues.length > 0
-                    implicitHeight: qualityColumn.implicitHeight + 28
-
+                    label: localeManager.strings.home.row_review
                     ColumnLayout {
                         id: qualityColumn
-                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                        Layout.fillWidth: true
                         spacing: 8
                         Text {
                             text: (localeManager.strings.home.quality_review_title || "Translations to review") + " (" + appBackend.qualityIssues.length + ")"
-                            color: t ? t.warning : "#f5b74f"
+                            color: Theme.warning
                             font.bold: true
                             font.pixelSize: 13
                         }
@@ -980,8 +1305,9 @@ Item {
                             model: appBackend.qualityIssues.slice(0, 5)
                             Text {
                                 Layout.fillWidth: true
-                                text: modelData.key + " · " + modelData.reason
-                                color: t ? t.textSecondary : "#9090b8"
+                                text: modelData.key + " · " + reviewDialog.reasonText(modelData)
+                                textFormat: Text.PlainText
+                                color: Theme.textSecondary
                                 font.pixelSize: 11
                                 elide: Text.ElideMiddle
                             }
@@ -993,15 +1319,30 @@ Item {
                                 onClicked: appBackend.retryQualityIssues()
                             }
                             Button {
-                                text: localeManager.strings.home.quality_open || "Open full list"
-                                onClicked: appBackend.openQualityReport()
+                                text: localeManager.strings.home.quality_open
+                                onClicked: reviewDialog.open()
                             }
                         }
                     }
                 }
 
-                Item { height: 8 }
+                Item { implicitHeight: 24 }
             }
         }
+
+        RunPanel {
+            docked: !root.wide
+            Layout.fillWidth: !root.wide
+            Layout.fillHeight: root.wide
+            Layout.preferredWidth: root.wide ? 300 : -1
+        }
+    }
+    Rectangle {
+        anchors.fill: parent
+        z: 10
+        visible: root.dropActive
+        color: Theme.alpha(Theme.accent, 0.06)
+        border.color: Theme.accent; border.width: 2
+        radius: Theme.radiusCard
     }
 }

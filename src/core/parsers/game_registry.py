@@ -129,7 +129,7 @@ class GameRegistryStore:
     def _collect_from_source(source: str, identifiers: Set[str]) -> None:
         # String literals: a plugin compares its own keywords, so they appear
         # spelled out in its source.
-        for _start, _end, value, _quote in _TOKENIZER.extract_strings(source):
+        for _start, _end, value, _quote in _TOKENIZER.extract_strings(source, use_tree_sitter=False):
             value = value.strip()
             if value:
                 identifiers.add(value)
@@ -230,7 +230,10 @@ def _collect_json_keys(body: str, identifiers: Set[str]) -> None:
         while after < length and raw[after] in (0x20, 0x09, 0x0A, 0x0D):
             after += 1
         if plain and after < length and raw[after] == 0x3A:  # b':'
-            key = body[opened:closed]
+            try:
+                key = raw[opened:closed].decode("utf-8")
+            except UnicodeDecodeError:
+                key = ""
             if key:
                 identifiers.add(key)
 

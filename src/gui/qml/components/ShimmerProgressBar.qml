@@ -24,7 +24,7 @@ Item {
             Text {
                 text: root.statusText
                 font.pixelSize: 12
-                color: root.themeObj ? root.themeObj.textSecondary : "#9090b8"
+                color: Theme.textSecondary
                 Layout.fillWidth: true
                 elide: Text.ElideRight
             }
@@ -33,7 +33,7 @@ Item {
                 text: root.isIndeterminate ? "..." : Math.round(Math.max(0, Math.min(1.0, root.value)) * 100) + "%"
                 font.pixelSize: 12
                 font.bold: true
-                color: root.themeObj ? root.themeObj.accentLight : "#a89bf9"
+                color: Theme.accentLight
             }
         }
 
@@ -43,7 +43,7 @@ Item {
             Layout.fillWidth: true
             height: 8
             radius: 4
-            color: root.themeObj ? root.themeObj.bg4 : "#2a2a3a"
+            color: Theme.bg4
             clip: true
 
             // Active fill bar
@@ -58,8 +58,8 @@ Item {
 
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
-                    GradientStop { position: 0.0; color: root.themeObj ? root.themeObj.accentDark : "#5a4dd4" }
-                    GradientStop { position: 1.0; color: root.themeObj ? root.themeObj.accent : "#7c6cf8" }
+                    GradientStop { position: 0.0; color: Theme.accentDark }
+                    GradientStop { position: 1.0; color: Theme.accent }
                 }
 
                 Behavior on width {
@@ -76,7 +76,7 @@ Item {
                     gradient: Gradient {
                         orientation: Gradient.Horizontal
                         GradientStop { position: 0.0; color: "transparent" }
-                        GradientStop { position: 0.5; color: "white" }
+                        GradientStop { position: 0.5; color: Theme.white }
                         GradientStop { position: 1.0; color: "transparent" }
                     }
 
@@ -100,8 +100,8 @@ Item {
                 gradient: Gradient {
                     orientation: Gradient.Horizontal
                     GradientStop { position: 0.0; color: "transparent" }
-                    GradientStop { position: 0.35; color: root.themeObj ? root.themeObj.accent : "#7c6cf8" }
-                    GradientStop { position: 0.65; color: "#ffffff" }
+                    GradientStop { position: 0.35; color: Theme.accent }
+                    GradientStop { position: 0.65; color: Theme.white }
                     GradientStop { position: 1.0; color: "transparent" }
                 }
                 NumberAnimation on x {

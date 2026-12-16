@@ -126,104 +126,120 @@ class NoteTagParser:
         """
         if tag_lower in self.CODE_BLOCK_TAG_KEYWORDS:
             return True
-        # Check if any code subword appears as a whole word or prefix within the tag name
+        # Whole-word check avoids false positives like <Medieval Lore> matching 'eval'
         for subword in self._CODE_TAG_SUBWORDS:
-            if subword in tag_lower:
+            if re.search(rf"\b{re.escape(subword)}\b", tag_lower):
                 return True
         return False
+
+    @staticmethod
+    def _trimmed_span(text: str, raw_start: int, raw_end: int) -> tuple[int, int, str]:
+        """Return (trimmed_start, trimmed_end, trimmed_text) preserving outer padding positions."""
+        slice_text = text[raw_start:raw_end]
+        stripped = slice_text.strip()
+        if not stripped:
+            return raw_start, raw_start, ""
+        leading = len(slice_text) - len(slice_text.lstrip())
+        trailing = len(slice_text) - len(slice_text.rstrip())
+        return raw_start + leading, raw_end - trailing, stripped
+
+    def _collect_spans(
+        self, note_text: str
+    ) -> list[tuple[int, int, int, int, str, str, bool]]:
+        """Collect non-overlapping note segments sorted by start offset.
+
+        Each tuple is:
+            (span_start, span_end, content_start, content_end, seg_type, text, is_translatable)
+        """
+        if not note_text or not note_text.strip():
+            return []
+
+        spans: list[tuple[int, int, int, int, str, str, bool]] = []
+        used_ranges: list[tuple[int, int]] = []
+
+        # Pass 1: block tags <TagName>...</TagName>
+        for m in self._BLOCK_TAG.finditer(note_text):
+            tag_name = m.group(1).strip()
+            tag_lower = tag_name.lower()
+            c_start, c_end, content = self._trimmed_span(note_text, m.start(2), m.end(2))
+
+            if self._is_code_block_tag(tag_lower):
+                is_text = False
+            else:
+                is_text = tag_lower in self.TEXT_VALUE_TAGS
+                if not is_text and content:
+                    is_text = self._looks_like_text(content)
+                if is_text and self._is_technical_value(content):
+                    is_text = False
+
+            spans.append((m.start(), m.end(), c_start, c_end, 'block_tag', content, is_text))
+            used_ranges.append((m.start(), m.end()))
+
+        # Pass 2: value tags <TagName: value> outside block tags
+        for m in self._VALUE_TAG.finditer(note_text):
+            if self._in_ranges(m.start(), used_ranges):
+                continue
+
+            tag_name = m.group(1).strip()
+            tag_lower = tag_name.lower()
+            c_start, c_end, value = self._trimmed_span(note_text, m.start(2), m.end(2))
+
+            is_text = tag_lower in self.TEXT_VALUE_TAGS
+            if not is_text and tag_lower not in self.SKIP_VALUE_TAGS:
+                is_text = self._looks_like_text(value, in_value_tag=True)
+            if is_text and self._is_technical_value(value):
+                is_text = False
+
+            spans.append((m.start(), m.end(), c_start, c_end, 'value_tag', value, is_text))
+            used_ranges.append((m.start(), m.end()))
+
+        # Pass 3: single tags <TagName>
+        for m in self._SINGLE_TAG.finditer(note_text):
+            if self._in_ranges(m.start(), used_ranges):
+                continue
+            if any(s <= m.start() < e for s, e in used_ranges):
+                continue
+            used_ranges.append((m.start(), m.end()))
+
+        # Pass 4: free text between tags
+        used_ranges.sort()
+        pos = 0
+        for start, end in used_ranges:
+            if pos < start:
+                c_start, c_end, text = self._trimmed_span(note_text, pos, start)
+                if text:
+                    is_text = self._looks_like_text(text) and not self._is_technical_value(text)
+                    spans.append((pos, start, c_start, c_end, 'free_text', text, is_text))
+            pos = end
+        if pos < len(note_text):
+            c_start, c_end, text = self._trimmed_span(note_text, pos, len(note_text))
+            if text:
+                is_text = self._looks_like_text(text) and not self._is_technical_value(text)
+                spans.append((pos, len(note_text), c_start, c_end, 'free_text', text, is_text))
+
+        spans.sort(key=lambda item: item[0])
+        return spans
 
     def parse_note(self, note_text: str) -> List[Tuple[str, str, bool]]:
         """
         Parse a note field into segments.
         
-        Args:
-            note_text: Raw note field content
-            
         Returns:
             List of (segment_text, segment_type, is_translatable) tuples.
             segment_type is one of: 'value_tag', 'block_tag', 'single_tag', 'free_text'
         """
-        if not note_text or not note_text.strip():
-            return []
-        
-        segments = []
-        
-        # First pass: find all block tags and their positions
-        used_ranges = []
-        
-        for m in self._BLOCK_TAG.finditer(note_text):
-            tag_name = m.group(1).strip()
-            content = m.group(2)
-            tag_lower = tag_name.lower()
-            
-            # Code block tags MUST never be translated regardless of content
-            if self._is_code_block_tag(tag_lower):
-                segments.append((m.start(), m.end(), tag_name, content.strip(),
-                                  'block_tag', False))
-                used_ranges.append((m.start(), m.end()))
-                continue
+        return [
+            (content, seg_type, is_trans)
+            for _s, _e, _cs, _ce, seg_type, content, is_trans in self._collect_spans(note_text)
+        ]
 
-            is_text = tag_lower in self.TEXT_VALUE_TAGS
-            # If content has natural language (spaces, non-ASCII), likely translatable
-            if not is_text and content.strip():
-                is_text = self._looks_like_text(content.strip())
-            if is_text and self._is_technical_value(content.strip()):
-                is_text = False
-            
-            segments.append((m.start(), m.end(), tag_name, content.strip(), 
-                           'block_tag', is_text))
-            used_ranges.append((m.start(), m.end()))
-        
-        # Second pass: find value tags not inside block tags
-        for m in self._VALUE_TAG.finditer(note_text):
-            if self._in_ranges(m.start(), used_ranges):
-                continue
-            
-            tag_name = m.group(1).strip()
-            value = m.group(2).strip()
-            tag_lower = tag_name.lower()
-            
-            is_text = tag_lower in self.TEXT_VALUE_TAGS
-            if not is_text and tag_lower not in self.SKIP_VALUE_TAGS:
-                # FP-18: value-tag context is stricter than free-text context
-                is_text = self._looks_like_text(value, in_value_tag=True)
-            if is_text and self._is_technical_value(value):
-                is_text = False
-            
-            segments.append((m.start(), m.end(), tag_name, value, 
-                           'value_tag', is_text))
-            used_ranges.append((m.start(), m.end()))
-        
-        # Third pass: find single tags
-        for m in self._SINGLE_TAG.finditer(note_text):
-            if self._in_ranges(m.start(), used_ranges):
-                continue
-            # Check it's not already matched as value tag
-            if any(s <= m.start() < e for s, e in used_ranges):
-                continue
-            used_ranges.append((m.start(), m.end()))
-        
-        # Fourth pass: extract free text between tags
-        used_ranges.sort()
-        pos = 0
-        free_texts = []
-        for start, end in used_ranges:
-            if pos < start:
-                text = note_text[pos:start].strip()
-                if text:
-                    free_texts.append((pos, start, '', text, 'free_text', 
-                                      self._looks_like_text(text) and not self._is_technical_value(text)))
-            pos = end
-        if pos < len(note_text):
-            text = note_text[pos:].strip()
-            if text:
-                free_texts.append((pos, len(note_text), '', text, 'free_text',
-                                  self._looks_like_text(text) and not self._is_technical_value(text)))
-        
-        segments.extend(free_texts)
-        segments.sort(key=lambda x: x[0])
-        
-        return [(s[3], s[4], s[5]) for s in segments]
+    def extract_indexed_segments(self, note_text: str) -> list[tuple[int, int, str, str]]:
+        """Return translatable `(content_start, content_end, seg_type, content)` spans."""
+        return [
+            (c_start, c_end, seg_type, content)
+            for _s, _e, c_start, c_end, seg_type, content, is_trans in self._collect_spans(note_text)
+            if is_trans and content and (len(content) > 1 or any(ord(c) > 127 for c in content))
+        ]
     
     def extract_translatable(self, note_text: str) -> List[str]:
         """
@@ -232,12 +248,11 @@ class NoteTagParser:
         Returns:
             List of translatable text strings
         """
-        parsed = self.parse_note(note_text)
-        return [text for text, seg_type, is_trans in parsed if is_trans and text]
+        return [text for _cs, _ce, _seg_type, text in self.extract_indexed_segments(note_text)]
     
     def rebuild_note(self, note_text: str, translations: dict) -> str:
         """
-        Rebuild a note field by replacing translatable segments with translations.
+        Rebuild a note field by replacing translatable spans in reverse offset order.
         
         Args:
             note_text: Original note field
@@ -246,51 +261,21 @@ class NoteTagParser:
         Returns:
             Note field with translatable parts replaced
         """
-        if not translations:
+        if not translations or not note_text:
             return note_text
-        
+
+        replacements: list[tuple[int, int, str]] = []
+        for c_start, c_end, _seg_type, content in self.extract_indexed_segments(note_text):
+            if content in translations and translations[content]:
+                replacements.append((c_start, c_end, translations[content]))
+
+        if not replacements:
+            return note_text
+
         result = note_text
-        
-        # Replace block tag contents
-        for m in self._BLOCK_TAG.finditer(note_text):
-            content = m.group(2).strip()
-            if content in translations:
-                tag_name = m.group(1).strip()
-                old = m.group(0)
-                new = f'<{tag_name}>\n{translations[content]}\n</{tag_name}>'
-                result = result.replace(old, new, 1)
-        
-        # Replace value tag contents
-        for m in self._VALUE_TAG.finditer(note_text):
-            value = m.group(2).strip()
-            if value in translations:
-                tag_name = m.group(1).strip()
-                old = m.group(0)
-                new = f'<{tag_name}: {translations[value]}>'
-                result = result.replace(old, new, 1)
-        
-        # Replace free text — use original note_text to identify safe positions,
-        # then apply to result. Guard: skip any orig that is already a tag content
-        # to avoid double-replacing. Operate on result using the original positions
-        # shifted by already-applied delta to avoid corrupting translated content.
-        block_tag_contents = {m.group(2).strip() for m in self._BLOCK_TAG.finditer(note_text)}
-        value_tag_contents = {m.group(2).strip() for m in self._VALUE_TAG.finditer(note_text)}
-        tag_contents = block_tag_contents | value_tag_contents
-        
-        for orig, translated in translations.items():
-            # Skip if this orig was a tag content (already handled above)
-            if orig in tag_contents:
-                continue
-            # Only replace if orig appears in the ORIGINAL note text (position anchor)
-            if orig not in note_text:
-                continue
-            # Apply to result — safe because orig is free text, not injected by
-            # earlier replacements (tag replacements change the entire tag span
-            # including delimiters, not just the inner text)
-            result = result.replace(orig, translated, 1)
-        
+        for c_start, c_end, translated in sorted(replacements, key=lambda item: item[0], reverse=True):
+            result = result[:c_start] + translated + result[c_end:]
         return result
-    
     def _looks_like_text(self, value: str, in_value_tag: bool = False) -> bool:
         """Check if a value looks like natural language text.
 

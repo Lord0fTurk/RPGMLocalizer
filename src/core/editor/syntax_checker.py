@@ -7,18 +7,8 @@ from __future__ import annotations
 import re
 from typing import List, Tuple
 
-# Comprehensive regex pattern matching standard RPG Maker codes, plugin codes,
-# XML/note tags, flavor brackets, and single-character control codes (XP/VX/VXA/MV/MZ).
-_CODE_PATTERN = re.compile(
-    r"""(?xi)
-    \\(?:
-        [a-z_]+(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])*\]|<[^>\r\n]*>)?  # e.g. \C[1], \V[10], \C[\V[1]], \fn<Font>, \eval<...>, \G
-        |[!.<>|^$\\{}]                                                  # single-character control codes: \!, \., \|, \^, \{, \}
-    )
-    |</?[a-zA-Z][a-zA-Z0-9_\s:-]*>                                     # <WordWrap>, <tag>
-    |\[(?:sad|happy|angry|sweat|confused|smirk|evil|thinking|doubt|grin|NOTE|custom)\d*\]  # Flavor emotion tags
-    """
-)
+from src.core.text_segmenter import SegmentType, segment_text
+from src.utils.i18n import tr
 
 # Turkish character mapping table for case-insensitive search normalization
 _TURKISH_LOWER_MAP = str.maketrans({
@@ -78,7 +68,11 @@ def extract_escape_codes(text: str) -> list[str]:
     """Extract all RPG Maker control codes from text preserving order."""
     if not text:
         return []
-    return _CODE_PATTERN.findall(text)
+    return [
+        seg.content
+        for seg in segment_text(text, merge_adjacent_codes=False)
+        if seg.type == SegmentType.CODE
+    ]
 
 
 def validate_codes(orig: str, trans: str) -> list[str]:
@@ -93,7 +87,7 @@ def validate_codes(orig: str, trans: str) -> list[str]:
     # Check for unclosed brackets in translation
     if trans:
         for bad_snippet in _find_unclosed_brackets(trans):
-            warnings.append(f"Kapatılmamış kaçış kodu parantezi: '{bad_snippet}'")
+            warnings.append(tr("backend.warn_unclosed", "Unclosed escape code bracket: '{snippet}'", snippet=bad_snippet))
 
     orig_codes = extract_escape_codes(orig or "")
     trans_codes = extract_escape_codes(trans or "")

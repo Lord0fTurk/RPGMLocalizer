@@ -115,3 +115,9 @@ USER_AGENTS = [
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 ]
 
+
+
+# NVIDIA API Catalog (build.nvidia.com), OpenAI-compatible. The free tier needs a personal
+# `nvapi-` key (NVIDIA Developer Program, no card) and is limited to roughly 40 requests/minute.
+NVIDIA_API_BASE_URL = "https://integrate.api.nvidia.com/v1"
+NVIDIA_DEFAULT_MODEL = "nvidia/riva-translate-4b-instruct-v2"

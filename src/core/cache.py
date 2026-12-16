@@ -60,6 +60,8 @@ class TranslationCache:
         self.misses = 0
         self._modified = False
         self._pending_writes = 0
+        self._journal_lines = 0  # entries appended since the main file was last rewritten
+        self._full_dirty = False  # a removal/clear needs the main file rewritten
 
         self._ensure_cache_dir()
         self._load_cache()
@@ -68,9 +70,51 @@ class TranslationCache:
         """Create cache directory if it doesn't exist."""
         os.makedirs(self.cache_dir, exist_ok=True)
 
+    COMPACT_AFTER = 2000  # journal entries that trigger rewriting the main file
+
     def _get_cache_file(self) -> str:
         """Get path to the cache file."""
         return os.path.join(self.cache_dir, "translation_cache.json")
+
+    def _get_journal_file(self) -> str:
+        """Append-only log of entries added since the main file was last written."""
+        return os.path.join(self.cache_dir, "translation_cache.journal")
+
+    def _replay_journal(self) -> None:
+        """Apply journalled entries (a crash can leave a truncated last line, which is skipped)."""
+        path = self._get_journal_file()
+        if not os.path.isfile(path):
+            return
+        replayed = 0
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        record = json.loads(line)
+                        self.cache[record["k"]] = record["e"]
+                        replayed += 1
+                    except (ValueError, KeyError, TypeError):
+                        continue
+        except OSError as exc:
+            logger.warning(f"Failed to read cache journal: {exc}")
+            return
+        if replayed:
+            self._journal_lines = replayed
+            logger.info(f"Replayed {replayed} journalled cache entries")
+
+    def _append_journal(self, key: str, entry: Dict) -> None:
+        # Open per append: no handle outlives the call, so cache folders can always be
+        # deleted or moved (Windows refuses to remove files that are still open).
+        try:
+            with open(self._get_journal_file(), "a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"k": key, "e": entry}, ensure_ascii=False) + "\n")
+            self._journal_lines += 1
+        except OSError as exc:
+            logger.warning(f"Cache journal write failed, falling back to full save: {exc}")
+            self._full_dirty = True
+
+    def _close_journal(self) -> None:
+        """Kept for API compatibility; the journal is never held open."""
 
     def _load_legacy_cache(self) -> Optional[Dict[str, Dict]]:
         """Attempt to load and migrate entries from legacy flat cache files."""
@@ -114,11 +158,13 @@ class TranslationCache:
             if legacy_entries:
                 self.cache = legacy_entries
                 self._modified = True
+                self._full_dirty = True
                 logger.info(
                     f"Imported {len(self.cache)} entries from legacy cache for project [{self.project_id}]"
                 )
             else:
                 self.cache = {}
+            self._replay_journal()
             return
 
         try:
@@ -128,32 +174,54 @@ class TranslationCache:
             if data.get("version") != self.CACHE_VERSION:
                 logger.warning("Cache version mismatch, starting fresh")
                 self.cache = {}
+                self._replay_journal()
                 return
 
             self.cache = data.get("entries", {})
             logger.info(f"Loaded {len(self.cache)} entries from cache")
+            self._replay_journal()
 
         except Exception as e:
             logger.warning(f"Failed to load cache: {e}")
             self.cache = {}
 
-    def save(self) -> None:
-        """Save cache to disk atomically."""
-        if not self._modified:
+    def save(self, *, compact: bool = False) -> None:
+        """Make pending entries durable.
+
+        New entries are already in the append-only journal, so a routine save only flushes it.
+        The main file is rewritten (``compact``) when removals happened, the journal grew past
+        ``COMPACT_AFTER`` entries, or the caller asks for it, e.g. when a run ends.
+        """
+        if not self._modified and not (compact and self._journal_lines):
             return
+        if not (compact or self._full_dirty or self._journal_lines >= self.COMPACT_AFTER):
+            self._modified = False
+            self._pending_writes = 0
+            return
+        self._compact()
 
+    def compact(self) -> None:
+        """Rewrite the main cache file and drop the journal."""
+        if self._modified or self._journal_lines or self._full_dirty:
+            self._compact()
+
+    def _compact(self) -> None:
         cache_file = self._get_cache_file()
-
         try:
             data = {
                 "version": self.CACHE_VERSION,
                 "last_updated": datetime.now().isoformat(),
                 "entries": self.cache,
             }
-
             with safe_write(cache_file, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
 
+            try:
+                os.remove(self._get_journal_file())
+            except FileNotFoundError:
+                pass
+            self._journal_lines = 0
+            self._full_dirty = False
             self._modified = False
             self._pending_writes = 0
             logger.info(f"Saved {len(self.cache)} entries to cache")
@@ -171,9 +239,14 @@ class TranslationCache:
         text: str,
         source_lang: str = "auto",
         target_lang: Optional[str] = None,
+        engine: Optional[str] = None,
     ) -> Optional[str]:
         """
         Get cached translation if available.
+
+        When *engine* is given, entries recorded by a different engine are ignored so that
+        switching engines does not silently reuse another engine's output. Entries without
+        an engine tag (manual editor edits, legacy caches) match every engine.
 
         Accepts either:
             get(text, source_lang, target_lang)
@@ -189,6 +262,8 @@ class TranslationCache:
         text_hash = self._hash_text(text, source_lang, target_lang)
 
         entry = self.cache.get(text_hash)
+        if entry and engine and entry.get("engine") and entry["engine"] != engine:
+            entry = None
         if entry:
             self.hits += 1
             return entry.get("translation")
@@ -196,8 +271,10 @@ class TranslationCache:
         self.misses += 1
         return None
 
-    def set(self, text: str, translation: str, source_lang: str, target_lang: str) -> None:
-        """Store a translation in the cache."""
+    def set(
+        self, text: str, translation: str, source_lang: str, target_lang: str, engine: Optional[str] = None
+    ) -> None:
+        """Store a translation in the cache, optionally tagged with the engine that produced it."""
         if not text or not text.strip() or not translation or not translation.strip():
             return
 
@@ -210,9 +287,12 @@ class TranslationCache:
             "target_lang": target_lang,
             "timestamp": datetime.now().isoformat(),
         }
+        if engine:
+            self.cache[text_hash]["engine"] = engine
         self._modified = True
         self._pending_writes += 1
-        if self._pending_writes >= 50:
+        self._append_journal(text_hash, self.cache[text_hash])
+        if self._journal_lines >= self.COMPACT_AFTER:
             self.save()
 
     def get_or_translate(
@@ -238,6 +318,7 @@ class TranslationCache:
         """Clear all cached entries."""
         self.cache = {}
         self._modified = True
+        self._full_dirty = True
         self.hits = 0
         self.misses = 0
 
@@ -252,6 +333,7 @@ class TranslationCache:
             del self.cache[key]
 
         self._modified = True
+        self._full_dirty = True
         logger.info(f"Cleared {len(to_remove)} entries for language {target_lang}")
 
     def get_stats(self) -> dict:
@@ -287,13 +369,14 @@ class TranslationCache:
 
         if to_remove:
             self._modified = True
+            self._full_dirty = True
             logger.info(f"Cleaned up {len(to_remove)} old cache entries")
 
     def __enter__(self) -> TranslationCache:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.save()
+        self.save(compact=True)
 
 
 # Global cache instance
@@ -319,7 +402,7 @@ def get_cache(
     else:
         current_dir = os.path.normcase(os.path.abspath(_cache.cache_dir))
         if requested_dir != current_dir:
-            _cache.save()
+            _cache.save(compact=True)
             _cache = TranslationCache(cache_dir=cache_dir, project_id=project_id, target_lang=target_lang)
 
     return _cache
@@ -329,5 +412,6 @@ def reset_cache() -> None:
     """Reset the global cache singleton. Call between different project runs."""
     global _cache
     if _cache is not None:
-        _cache.save()
+        _cache.save(compact=True)
+        _cache._close_journal()
     _cache = None

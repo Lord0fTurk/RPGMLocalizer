@@ -21,9 +21,11 @@ from .extraction_surface_registry import ExtractionSurfaceRegistry
 from .plugin_family_registry import PluginFamilyProfile, PluginFamilyRegistry
 from .plugin_metadata import PluginMetadataStore, PluginFileMetadata, PluginParameterMetadata
 from .json_field_rules import is_protected_structured_noop_file
+from .note_tag_parser import NoteTagParser
 from .structured_json_extractor import StructuredJsonExtractor
 from .technical_invariants import JsonAssetInvariantVerifier, JsonTechnicalInvariantVerifier
 from .game_registry import GameRegistry, get_registry, find_project_root
+from .localization_surfaces import canonicalize_lang_code, is_external_locale_file
 from .scene_orchestrator import is_safe_dialogue_text
 from src.utils.file_ops import read_text_file
 
@@ -31,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 _ASSET_REGISTRY_CACHE: Dict[str, Set[str]] = {}
 _ASSET_REGISTRY_LOCK = threading.Lock()
+_PLUGIN_METADATA_CACHE: Dict[str, PluginMetadataStore] = {}
+_PLUGIN_METADATA_LOCK = threading.Lock()
 
 class JsonParser(BaseParser):
     """
@@ -143,7 +147,8 @@ class JsonParser(BaseParser):
         'audio', 'bgm', 'bgs', 'me', 'se', 'sound',
         'image', 'img', 'picture', 'face', 'character', 'enemy',
         'actor', 'battler', 'system', 'animation', 'battleback',
-        'tileset', 'parallax', 'title', 'font', 'movie', 'video',
+        'tileset', 'parallax', 'title1', 'title2', 'titles1', 'titles2',
+        'title screen', 'font', 'movie', 'video',
         'icon', 'iconset', 'window',
     )
     PLUGIN_METADATA_ASSET_LIST_HINTS = (
@@ -245,18 +250,40 @@ class JsonParser(BaseParser):
         "weapons.json",
     }
     
-    def __init__(self, translate_notes: bool = False, translate_comments: bool = False, **kwargs):
+    def __init__(
+        self,
+        translate_notes: bool = False,
+        translate_comments: bool = False,
+        source_lang: str = "auto",
+        target_lang: str | None = None,
+        extra_locale_dirs: list[str] | tuple[str, ...] | None = None,
+        preserve_system_locale: bool = False,
+        **kwargs,
+    ):
         """
         Args:
             translate_notes: If True, includes 'note' fields for translation.
             translate_comments: If True, includes comments (code 108/408).
+            source_lang: Source language hint used to filter multi-language locale objects.
+            target_lang: Optional target locale hint for System.json adjustments.
+            extra_locale_dirs: Optional custom external locale directory basenames.
+            preserve_system_locale: Keep original System.json locale when multilingual external surfaces exist.
         """
         super().__init__(**kwargs)
         self.translate_notes = translate_notes
         self.translate_comments = translate_comments
+        self.source_lang = (source_lang or "auto").strip().lower()
+        self.target_lang = (target_lang or "").strip().lower()
+        self.preserve_system_locale = bool(preserve_system_locale)
+        self._extra_locale_dirs: tuple[str, ...] = (
+            tuple(d.strip("/\\ ").lower() for d in extra_locale_dirs if isinstance(d, str) and d.strip())
+            if extra_locale_dirs
+            else ()
+        )
         self.extracted: List[Tuple[str, str, str]] = []
         self._js_tokenizer = JSStringTokenizer()
         self._js_safe_sink_extractor = None
+        self._note_tag_parser = NoteTagParser()
         self._surface_registry = ExtractionSurfaceRegistry()
         self._plugin_family_registry = PluginFamilyRegistry()
         self._skip_fields = self.SKIP_FIELDS.copy()
@@ -285,6 +312,7 @@ class JsonParser(BaseParser):
         self._last_speaker_name: str = ""
         self._active_picture_bust: bool = False
         self._current_file_basename: str = ""
+        self._current_file_path: str = ""
 
     def _reset_event_context(self) -> None:
         """Reset per-event face/speaker state between events."""
@@ -329,6 +357,7 @@ class JsonParser(BaseParser):
         self._plugin_metadata_store = self._build_plugin_metadata_store(file_path) if is_main_plugins_js else None
         
         self.extracted = []
+        self._current_file_path = file_path
         self._current_file_basename = os.path.basename(file_path).lower()
         
         if is_js:
@@ -374,16 +403,33 @@ class JsonParser(BaseParser):
         return self.extracted
     
     def _is_locale_file(self, file_path: str) -> bool:
-        """Check if this is a locale file from DKTools or similar plugins."""
-        # Normalize path separators and check if 'locales' folder is in path
-        normalized = file_path.replace('\\', '/').lower()
-        if '/locales/' in normalized and file_path.lower().endswith('.json'):
+        """Check if this is a locale file from DKTools, Iavra, SRD, or similar plugins."""
+        if is_external_locale_file(file_path, extra_dir_names=self._extra_locale_dirs):
             return True
         return os.path.basename(file_path).lower() in self.LOCALE_LIKE_FILENAMES
 
     def _extract_from_locale(self, data: Any, current_path: str = "") -> None:
-        """Extract text from locale-like files, supporting nested dict/list structures."""
+        """Extract text from locale-like files, filtering multi-language dicts safely."""
         if isinstance(data, dict):
+            if len(data) >= 2:
+                mapped_keys = {key: canonicalize_lang_code(str(key)) for key in data}
+                if all(lang is not None for lang in mapped_keys.values()):
+                    desired = canonicalize_lang_code(self.source_lang) if self.source_lang != "auto" else None
+                    if desired:
+                        matching_items = [
+                            (key, data[key])
+                            for key, lang in mapped_keys.items()
+                            if lang == desired
+                            or (desired == "zh" and lang in ("zh-cn", "zh-tw"))
+                            or (lang == "zh" and desired in ("zh-cn", "zh-tw"))
+                        ]
+                        if matching_items:
+                            for key, value in matching_items:
+                                safe_key = self._escape_path_key(str(key))
+                                next_path = f"{current_path}.{safe_key}" if current_path else safe_key
+                                self._extract_from_locale(value, next_path)
+                            return
+
             for key, value in data.items():
                 safe_key = self._escape_path_key(str(key))
                 next_path = f"{current_path}.{safe_key}" if current_path else safe_key
@@ -432,10 +478,12 @@ class JsonParser(BaseParser):
         for i, plugin in enumerate(data):
             if not isinstance(plugin, dict):
                 continue
-                
+
             name = plugin.get('name', '')
             family_profile = self._plugin_family_registry.classify(name)
             status = plugin.get('status', False)
+            if not status:
+                continue
             parameters = plugin.get('parameters', {})
             
             # Skip known non-translatable plugins entirely
@@ -462,7 +510,29 @@ class JsonParser(BaseParser):
         plugins_dir = os.path.join(os.path.dirname(file_path), "plugins")
         if not os.path.isdir(plugins_dir):
             return None
-        return PluginMetadataStore(plugins_dir)
+        return self._get_cached_metadata_store(plugins_dir)
+
+    def _get_plugin_metadata_store(self, file_path: str) -> PluginMetadataStore | None:
+        """Locate and cache the project's js/plugins metadata store from any data/file path."""
+        if not file_path:
+            return None
+        root = find_project_root(file_path)
+        if not root:
+            return None
+        plugins_dir = os.path.join(root, "js", "plugins")
+        if not os.path.isdir(plugins_dir):
+            return None
+        return self._get_cached_metadata_store(plugins_dir)
+
+    @staticmethod
+    def _get_cached_metadata_store(plugins_dir: str) -> PluginMetadataStore:
+        normalized = os.path.normcase(os.path.abspath(plugins_dir))
+        with _PLUGIN_METADATA_LOCK:
+            store = _PLUGIN_METADATA_CACHE.get(normalized)
+            if store is None:
+                store = PluginMetadataStore(plugins_dir)
+                _PLUGIN_METADATA_CACHE[normalized] = store
+            return store
 
     def _extract_plugin_parameters(
         self,
@@ -470,17 +540,21 @@ class JsonParser(BaseParser):
         base_path: str,
         plugin_metadata: PluginFileMetadata,
         family_profile: PluginFamilyProfile | None = None,
+        sink: List[Tuple[str, str, str]] | None = None,
     ) -> None:
         """Extract plugin parameters using plugin header metadata when available."""
+        target = sink if sink is not None else self.extracted
         if not isinstance(parameters, dict):
-            self._extract_mz_plugin_args(parameters, base_path, self.extracted, family_profile)
+            self._extract_mz_plugin_args(parameters, base_path, target, family_profile)
             return
 
         for key, value in parameters.items():
             safe_key = self._escape_path_key(key)
             param_path = f"{base_path}.{safe_key}"
             param_metadata = plugin_metadata.get_param(key)
-            self._extract_plugin_parameter_value(value, param_path, key, param_metadata, plugin_metadata, family_profile)
+            self._extract_plugin_parameter_value(
+                value, param_path, key, param_metadata, plugin_metadata, family_profile, sink=target
+            )
 
     def _extract_plugin_parameter_value(
         self,
@@ -490,22 +564,28 @@ class JsonParser(BaseParser):
         param_metadata: PluginParameterMetadata | None,
         plugin_metadata: PluginFileMetadata,
         family_profile: PluginFamilyProfile | None = None,
+        sink: List[Tuple[str, str, str]] | None = None,
     ) -> None:
         """Recursively extract a plugin parameter value using optional metadata."""
+        target = sink if sink is not None else self.extracted
         parsed_json = self._parse_plugin_parameter_json(value)
         if parsed_json is not None:
-            self._extract_plugin_parameter_container(parsed_json, f"{current_path}.@JSON", param_metadata, plugin_metadata, family_profile)
+            self._extract_plugin_parameter_container(
+                parsed_json, f"{current_path}.@JSON", param_metadata, plugin_metadata, family_profile, sink=target
+            )
             return
 
         if isinstance(value, str):
             if self._should_extract_plugin_parameter_value(key, value, param_metadata, plugin_metadata, family_profile):
-                self.extracted.append((current_path, value, "dialogue_block"))
+                target.append((current_path, value, "dialogue_block"))
             elif self.is_uncertain_text(value):
                 self._listed_entries.append((current_path, value, "dialogue_block"))
             return
 
         if isinstance(value, (dict, list)):
-            self._extract_plugin_parameter_container(value, current_path, param_metadata, plugin_metadata, family_profile)
+            self._extract_plugin_parameter_container(
+                value, current_path, param_metadata, plugin_metadata, family_profile, sink=target
+            )
 
     def _extract_plugin_parameter_container(
         self,
@@ -514,8 +594,10 @@ class JsonParser(BaseParser):
         container_metadata: PluginParameterMetadata | None,
         plugin_metadata: PluginFileMetadata,
         family_profile: PluginFamilyProfile | None = None,
+        sink: List[Tuple[str, str, str]] | None = None,
     ) -> None:
         """Recurse into parsed plugin parameter JSON containers."""
+        target = sink if sink is not None else self.extracted
         if isinstance(container, dict):
             # Sound spec guard: skip dicts that look like audio objects ({name, volume/pitch/pan})
             if self._is_sound_like_object(container):
@@ -525,7 +607,9 @@ class JsonParser(BaseParser):
                 safe_key = self._escape_path_key(key)
                 nested_path = f"{current_path}.{safe_key}" if current_path else safe_key
                 nested_metadata = struct_fields.get(key) if struct_fields else None
-                self._extract_plugin_parameter_value(value, nested_path, key, nested_metadata, plugin_metadata, family_profile)
+                self._extract_plugin_parameter_value(
+                    value, nested_path, key, nested_metadata, plugin_metadata, family_profile, sink=target
+                )
             return
 
         if isinstance(container, list):
@@ -536,17 +620,21 @@ class JsonParser(BaseParser):
                 if isinstance(item, str):
                     parsed_item = self._parse_plugin_parameter_json(item)
                     if parsed_item is not None:
-                        self._extract_plugin_parameter_container(parsed_item, f"{nested_path}.@JSON", item_metadata, plugin_metadata, family_profile)
+                        self._extract_plugin_parameter_container(
+                            parsed_item, f"{nested_path}.@JSON", item_metadata, plugin_metadata, family_profile, sink=target
+                        )
                         continue
                     if surface == "menu_label" and self._looks_like_textual_value(item):
                         if not (self._contains_asset_reference(item) or self._matches_known_asset_identifier(item) or self._is_technical_string(item)):
-                            self.extracted.append((nested_path, item, "dialogue_block"))
+                            target.append((nested_path, item, "dialogue_block"))
                             continue
                     item_key = item_metadata.name if item_metadata else current_path
                     if self._should_extract_plugin_parameter_value(item_key, item, item_metadata, plugin_metadata, family_profile):
-                        self.extracted.append((nested_path, item, "dialogue_block"))
+                        target.append((nested_path, item, "dialogue_block"))
                     continue
-                self._extract_plugin_parameter_container(item, nested_path, item_metadata, plugin_metadata, family_profile)
+                self._extract_plugin_parameter_container(
+                    item, nested_path, item_metadata, plugin_metadata, family_profile, sink=target
+                )
 
     def _parse_plugin_parameter_json(self, value: Any) -> Any | None:
         """Parse nested JSON stored as a plugin parameter string."""
@@ -1065,22 +1153,41 @@ class JsonParser(BaseParser):
     TEXT_KEY_SUFFIXES = (':str', ':num')
     
     def _extract_tags_from_note(self, note: str, base_path: str) -> List[Tuple[str, str]]:
-        if not isinstance(note, str) or not note.strip(): return []
-        results = []
-        # Pattern 1: Block tags (e.g. <Description>...</Description>)
-        pattern_block = r'<(?P<tag>\w*(?:Description|Text|Message|Desc|Name)\w*)>(?P<content>.*?)</(?P=tag)>'
-        for i, match in enumerate(re.finditer(pattern_block, note, re.IGNORECASE | re.DOTALL)):
-            content = match.group('content').strip()
-            if len(content) > 1 and self._is_extractable_runtime_text(content, is_dialogue=True):
-                results.append((f"{base_path}.@NOTEBLOCK_{i}", content))
-                
-        # Pattern 2: Inline tags (e.g. <Desc: text>)
-        pattern_inline = r'<(?P<tag>\w*(?:_name|_desc|_text|_msg|Name|Desc|Text|Message)):(?P<content>.*?)>'
-        for i, match in enumerate(re.finditer(pattern_inline, note, re.IGNORECASE)):
-            content = match.group('content').strip()
-            if len(content) > 1 and self._is_extractable_runtime_text(content, is_dialogue=True):
-                results.append((f"{base_path}.@NOTEINLINE_{i}", content))
+        if not isinstance(note, str) or not note.strip():
+            return []
+        results: List[Tuple[str, str]] = []
+        for idx, (_c_start, _c_end, _seg_type, content) in enumerate(
+            self._note_tag_parser.extract_indexed_segments(note)
+        ):
+            if self._contains_asset_reference(content):
+                continue
+            if self.blacklist_patterns and any(p.search(content) for p in self.blacklist_patterns):
+                continue
+            results.append((f"{base_path}.@NOTETAG_{idx}", content))
         return results
+
+    def _apply_note_tag_segments(self, data: Any, base_path: str, updates: list) -> None:
+        note = self._get_value_at_path(data, base_path)
+        if not isinstance(note, str):
+            return
+        segments = self._note_tag_parser.extract_indexed_segments(note)
+        if not segments:
+            return
+
+        replacements: List[Tuple[int, int, str]] = []
+        for idx, trans_text in updates:
+            if idx is None or idx < 0 or idx >= len(segments) or not trans_text:
+                continue
+            c_start, c_end, _seg_type, _orig = segments[idx]
+            replacements.append((c_start, c_end, trans_text))
+
+        if not replacements:
+            return
+
+        new_note = note
+        for c_start, c_end, trans_text in sorted(replacements, key=lambda item: item[0], reverse=True):
+            new_note = new_note[:c_start] + trans_text + new_note[c_end:]
+        self._set_value_at_path(data, base_path, new_note)
 
     def _apply_note_tag_translation(self, data: Any, base_path: str, updates: list, is_block: bool):
         note = self._get_value_at_path(data, base_path)
@@ -1428,7 +1535,7 @@ class JsonParser(BaseParser):
         
         # Show Text (401) / Scroll Text (405) / Show Text Header (101 - MZ Speaker Name)
         if code in [401, 405]:
-            if len(params) > 0 and self._is_extractable_runtime_text(params[0], is_dialogue=True):
+            if len(params) > 0 and self._is_extractable_runtime_text(params[0], is_dialogue=True, check_asset_stems=False):
                 target.append((f"{path}.parameters.0", params[0], "message_dialogue"))
 
         elif code == 101:
@@ -1436,30 +1543,24 @@ class JsonParser(BaseParser):
             # in MZ: [faceName, faceIndex, background, positionType, speakerName]
             if len(params) >= 5:
                 speaker_name = params[4]
-                if self._is_extractable_runtime_text(speaker_name, is_dialogue=True):
+                if self._is_extractable_runtime_text(speaker_name, is_dialogue=True, check_asset_stems=False):
                     target.append((f"{path}.parameters.4", speaker_name, "name"))
         
-        # Show Scrolling Text Header (105)
-        # Format: [speed, noFastForward] - no text here, but some plugins add title
+        # Show Scrolling Text Header (105): marks scroll start, no player-visible text
         elif code == 105:
-            # Standard code 105 doesn't have text, but check for extended params
-            if len(params) >= 3 and isinstance(params[2], str):
-                if self._is_extractable_runtime_text(params[2], is_dialogue=True):
-                    target.append((f"{path}.parameters.2", params[2], "system"))
+            pass
         
         # Show Choices (102)
         elif code == 102:
             choices = params[0] if len(params) > 0 else []
             if isinstance(choices, list):
                 for c_i, choice in enumerate(choices):
-                    if self._is_extractable_runtime_text(choice, is_dialogue=True):
+                    if self._is_extractable_runtime_text(choice, is_dialogue=True, check_asset_stems=False):
                         target.append((f"{path}.parameters.0.{c_i}", choice, "choice"))
                         
-        # When [Choice] (402) - Translate branch label
+        # When [Choice] (402) is synced automatically from code 102 and intentionally skipped.
         elif code == 402:
-            if len(params) > 1 and isinstance(params[1], str):
-                if self._is_extractable_runtime_text(params[1], is_dialogue=True):
-                    target.append((f"{path}.parameters.1", params[1], "choice"))
+            return
 
         # Label (118) / Jump to Label (119)
         elif code in [118, 119]:
@@ -1487,7 +1588,7 @@ class JsonParser(BaseParser):
                 target.append((f"{path}.parameters.0", params[0], "comment"))
         
         elif code in [320, 324, 325]:
-            if len(params) > 1 and self._is_extractable_runtime_text(params[1], is_dialogue=True):
+            if len(params) > 1 and self._is_extractable_runtime_text(params[1], is_dialogue=True, check_asset_stems=False):
                 target.append((f"{path}.parameters.1", params[1], "name"))
         
         # Plugin Command MV (356) - params[0] is command string
@@ -1501,15 +1602,28 @@ class JsonParser(BaseParser):
             if len(params) >= 4:
                 # params format: [pluginName, commandName, commandText, {args}]
                 plugin_name = params[0] if isinstance(params[0], str) else ""
+                command_name = params[1] if isinstance(params[1], str) else ""
 
                 # Skip known non-translatable plugins (particle effects, etc.)
                 if self._is_non_translatable_plugin(plugin_name):
                     return
 
-                # Also check args dict for common text fields
-                if len(params) > 3 and isinstance(params[3], dict):
+                if isinstance(params[3], dict):
                     args = params[3]
-                    self._extract_mz_plugin_args(args, f"{path}.parameters.3", target)
+                    meta_store = self._get_plugin_metadata_store(getattr(self, "_current_file_path", ""))
+                    plugin_meta = meta_store.get(plugin_name) if meta_store else None
+                    cmd_args = plugin_meta.get_command_args(command_name) if plugin_meta else None
+                    family_profile = self._plugin_family_registry.classify(plugin_name)
+                    if cmd_args and plugin_meta is not None:
+                        for arg_key, arg_val in args.items():
+                            safe_key = self._escape_path_key(arg_key)
+                            arg_path = f"{path}.parameters.3.{safe_key}"
+                            arg_meta = cmd_args.get(arg_key)
+                            self._extract_plugin_parameter_value(
+                                arg_val, arg_path, arg_key, arg_meta, plugin_meta, family_profile, sink=target
+                            )
+                    else:
+                        self._extract_mz_plugin_args(args, f"{path}.parameters.3", target, family_profile)
         
         # Script commands (355/655) are now handled via _process_script_block in _process_list
         # with proper multi-line merging and JSStringTokenizer extraction.
@@ -1556,16 +1670,7 @@ class JsonParser(BaseParser):
         for idx, (start, end, value, quote) in enumerate(strings):
             if not value.strip() or not self._is_extractable_runtime_text(value, is_dialogue=True):
                 continue
-                
-            # STRICT HEURISTIC FOR SCRIPT STRINGS:
-            # Script strings are dangerous (e.g. Galv.CACHE.load('pictures', 'Vale1'))
-            # Only translate if it looks like a real sentence (has spaces) or is already localized (non-ascii)
-            has_spaces = ' ' in value.strip()
-            has_non_ascii = any(ord(c) > 127 for c in value)
-            
-            if not ((has_spaces and len(value.strip()) > 3) or has_non_ascii):
-                continue
-            
+
             if line_count > 0:
                 path = f"{base_path}.@SCRIPTMERGE{line_count}.@JS{idx}"
             else:
@@ -1646,13 +1751,15 @@ class JsonParser(BaseParser):
             target.append((f"{path}.parameters.0.@MVCMD{quote_index}", segment_text, "dialogue_block"))
 
     def _filter_js_strings_by_safe_sinks(self, js_code: str, isolate_native: bool = False) -> List[Tuple[int, int, str, str]]:
-        """Keep tokenizer strings only when a safe AST sink confirms them."""
-        tokenizer_strings = self._js_tokenizer.extract_translatable_strings(js_code)
-        if not tokenizer_strings:
+        """Extract exact (start, end, text, quote) spans confirmed by safe AST sinks."""
+        if not js_code or not js_code.strip():
             return []
         if sys.platform == "win32" and isolate_native:
-            command = ([sys.executable, "--js-ast-worker"] if getattr(sys, "frozen", False)
-                       else [sys.executable, "-m", "src.core.parsers.js_ast_worker"])
+            command = (
+                [sys.executable, "--js-ast-worker", "--spans"]
+                if getattr(sys, "frozen", False)
+                else [sys.executable, "-m", "src.core.parsers.js_ast_worker", "--spans"]
+            )
             try:
                 completed = subprocess.run(
                     command, input=js_code.encode("utf-8", errors="replace"),
@@ -1664,25 +1771,19 @@ class JsonParser(BaseParser):
                     logger.warning("JS AST helper failed (%s); skipping unsafe JS strings: %s",
                                    completed.returncode, completed.stderr.decode("utf-8", errors="replace")[-300:])
                     return []
-                safe_entries = json.loads(completed.stdout.decode("utf-8"))
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                raw_spans = json.loads(completed.stdout.decode("utf-8"))
+                return [
+                    (int(start), int(end), str(text), str(quote))
+                    for start, end, text, quote in raw_spans
+                ]
+            except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as exc:
                 logger.warning("JS AST helper unavailable; skipping unsafe JS strings: %s", exc)
                 return []
-        else:
-            if self._js_safe_sink_extractor is None:
-                self._js_safe_sink_extractor = JavaScriptAstAuditExtractor()
-            safe_entries, _engine = self._js_safe_sink_extractor.extract_safe_sink_entries_from_source(js_code)
-        if not safe_entries:
-            return []
 
-        allowed = Counter(text for _path, text, _tag in safe_entries)
-        filtered: List[Tuple[int, int, str, str]] = []
-        for token in tokenizer_strings:
-            if allowed.get(token[2], 0) <= 0:
-                continue
-            allowed[token[2]] -= 1
-            filtered.append(token)
-        return filtered
+        if self._js_safe_sink_extractor is None:
+            self._js_safe_sink_extractor = JavaScriptAstAuditExtractor()
+        spans, _engine = self._js_safe_sink_extractor.extract_safe_sink_spans_from_source(js_code)
+        return spans
 
     def _extract_mz_plugin_args(
         self,
@@ -1910,16 +2011,16 @@ class JsonParser(BaseParser):
         """Extract system terms (basic, commands, params, messages)."""
         if isinstance(data, list):
             for i, item in enumerate(data):
-                if self._is_extractable_runtime_text(item, is_dialogue=True):
+                if self._is_extractable_runtime_text(item, is_dialogue=True, check_asset_stems=False):
                     self.extracted.append((f"{path}.{i}", item, "system"))
         elif isinstance(data, dict):
             for key, value in data.items():
                 safe_key = self._escape_path_key(key)
-                if self._is_extractable_runtime_text(value, is_dialogue=True):
+                if self._is_extractable_runtime_text(value, is_dialogue=True, check_asset_stems=False):
                     self.extracted.append((f"{path}.{safe_key}", value, "system"))
                 elif isinstance(value, list):
                     for i, item in enumerate(value):
-                        if self._is_extractable_runtime_text(item, is_dialogue=True):
+                        if self._is_extractable_runtime_text(item, is_dialogue=True, check_asset_stems=False):
                             self.extracted.append((f"{path}.{safe_key}.{i}", item, "system"))
 
     @staticmethod
@@ -2061,17 +2162,23 @@ class JsonParser(BaseParser):
         """Return the cached identifier registry for the project containing ``file_path``."""
         return get_registry(find_project_root(file_path))
 
-    def _is_extractable_runtime_text(self, text: Any, *, is_dialogue: bool = False) -> bool:
+    def _is_extractable_runtime_text(
+        self,
+        text: Any,
+        *,
+        is_dialogue: bool = False,
+        check_asset_stems: bool = True,
+    ) -> bool:
         """Central safety gate for extracted runtime text across JSON surfaces."""
         if not isinstance(text, str):
             return False
-        if hasattr(self, "_game_registry") and self._game_registry and self._game_registry.matches_identifier(text):
+        if check_asset_stems and hasattr(self, "_game_registry") and self._game_registry and self._game_registry.matches_identifier(text):
             return False
         if not self.is_safe_to_translate(text, is_dialogue=is_dialogue):
             return False
         if self._contains_asset_reference(text):
             return False
-        if self._matches_known_asset_identifier(text):
+        if check_asset_stems and self._matches_known_asset_identifier(text):
             return False
         if self._is_technical_string(text):
             return False
@@ -2162,6 +2269,7 @@ class JsonParser(BaseParser):
     def apply_translation(self, file_path: str, translations: Dict[str, str]) -> Any:
         """Apply translations. Handles JSON, MV js/plugins.js, and locale files."""
         self.last_apply_error = None
+        self._current_file_path = file_path
         self._known_asset_identifiers = self._get_known_asset_identifiers(file_path)
         self._game_registry = self._get_game_registry(file_path)
         content, self._file_encoding = read_text_file(file_path)
@@ -2230,6 +2338,7 @@ class JsonParser(BaseParser):
         direct_updates = {}
         script_updates = {} # { 'base_path': [(line_count, js_index, trans_text), ...] }
         mv_plugin_updates = {} # { 'command_path': [(segment_index, trans_text), ...] }
+        note_tag_updates = {}
         note_block_updates = {}
         note_inline_updates = {}
         
@@ -2241,11 +2350,10 @@ class JsonParser(BaseParser):
 
         for path, trans_text in translations.items():
             if isinstance(trans_text, str):
-                # Hardened Translation Sanitization: Translation engines (DeepL/Google/etc) often corrupt 
-                # spacing around RPG Maker escape codes (turning "\n" into "\ n" or "\c[0]" into "\ c [0]").
-                # This explicitly breaks JSON.parse() inside plugins when nested parameters are evaluated.
-                # Here we repair one-or-more backslashes followed by spaces before a letter/brace.
-                trans_text = re.sub(r'(\\+)\s+([a-zA-Z{}])', r'\1\2', trans_text)
+                # Hardened Translation Sanitization: repair spaces accidentally inserted
+                # between RPG Maker escape command letters and their arguments (e.g. "\C [0]").
+                trans_text = re.sub(r'(\\[A-Za-z]+)\s+(\[[^\]]*\])', r'\1\2', trans_text)
+                trans_text = re.sub(r'\\\s+([cCiIpPfFwWvVnNoOaAhHxXyY]\[)', r'\\\1', trans_text)
 
             if self._should_block_asset_like_translation_update(original_data, path, trans_text):
                 logger.warning(
@@ -2307,6 +2415,13 @@ class JsonParser(BaseParser):
                 if base_path not in script_updates:
                     script_updates[base_path] = []
                 script_updates[base_path].append((line_count, js_index, trans_text))
+            elif ".@NOTETAG_" in path:
+                parts = path.split(".@NOTETAG_", 1)
+                base_path = parts[0]
+                idx = _try_int(parts[1])
+                if base_path not in note_tag_updates:
+                    note_tag_updates[base_path] = []
+                note_tag_updates[base_path].append((idx, trans_text))
             elif ".@NOTEBLOCK_" in path:
                 parts = path.split(".@NOTEBLOCK_")
                 base_path = parts[0]
@@ -2340,16 +2455,14 @@ class JsonParser(BaseParser):
             self._apply_mv_plugin_command_translation(data, command_path, updates)
 
         # 5. Apply Note Tag Translations
+        for base_path, updates in note_tag_updates.items():
+            self._apply_note_tag_segments(data, base_path, updates)
         for base_path, updates in note_block_updates.items():
             self._apply_note_tag_translation(data, base_path, updates, is_block=True)
         for base_path, updates in note_inline_updates.items():
             self._apply_note_tag_translation(data, base_path, updates, is_block=False)
                 
         if is_locale_file:
-            for key, trans_text in translations.items():
-                if not isinstance(trans_text, str) or not trans_text:
-                    continue
-                self._set_value_at_path(data, key, trans_text)
             if original_data is not None:
                 asset_violations = self._asset_invariant_verifier.find_mutated_assets(original_data, data)
                 if asset_violations:
@@ -2414,10 +2527,29 @@ class JsonParser(BaseParser):
                     )
                     return None
             if isinstance(data, dict) and os.path.basename(file_path).lower() == "system.json":
-                if "locale" in data and data["locale"] != "en_US":
-                    data["locale"] = "en_US"
+                if not self.preserve_system_locale and "locale" in data and isinstance(data["locale"], str):
+                    resolved_locale = self._resolve_target_system_locale(data["locale"])
+                    if resolved_locale:
+                        data["locale"] = resolved_locale
             self._sync_choice_branches(data)
             return data
+
+    def _resolve_target_system_locale(self, current_locale: str) -> str:
+        """Select a game System.json locale compatible with target_lang."""
+        if not self.target_lang:
+            return current_locale
+        tl = self.target_lang.replace("_", "-").lower()
+        if tl.startswith("ja"):
+            return "ja_JP"
+        if tl in ("zh-tw", "zh-hant", "zh-hk"):
+            return "zh_TW"
+        if tl.startswith("zh"):
+            return "zh_CN"
+        if tl.startswith("ko"):
+            return "ko_KR"
+        if tl.startswith("ru"):
+            return "ru_RU"
+        return "en_US"
 
     def _should_block_asset_like_translation_update(
         self,
@@ -2457,7 +2589,8 @@ class JsonParser(BaseParser):
         path_asset_context = self._is_asset_context_path(path) or self._is_audio_key_context(path)
         if not path_asset_context:
             if (
-                ' ' not in original_clean
+                self._is_plugin_parameter_path(path)
+                and ' ' not in original_clean
                 and len(original_clean) < 40
                 and self._matches_known_asset_identifier(original_clean)
             ):
@@ -2535,7 +2668,7 @@ class JsonParser(BaseParser):
                 return nested_obj
             return self._resolve_original_value_for_translation_path(nested_obj, nested_path)
 
-        if any(marker in path for marker in (".@JS", ".@MVCMD", ".@NOTEBLOCK_", ".@NOTEINLINE_")):
+        if any(marker in path for marker in (".@JS", ".@MVCMD", ".@NOTETAG_", ".@NOTEBLOCK_", ".@NOTEINLINE_")):
             return None
 
         return self._get_value_at_path(data, path)
@@ -2547,13 +2680,13 @@ class JsonParser(BaseParser):
         translations: Dict[str, str],
     ) -> List[str]:
         """Return translation keys that are not part of the structured file's allowed surface."""
-        allowed_entries: List[Tuple[str, str, str]] = []
-        self._structured_extractor.extract(file_path, data, allowed_entries)
-        if self.translate_notes and not is_protected_structured_noop_file(file_path):
-            self._extract_structured_note_entries(data, "", allowed_entries)
-
-        allowed_paths = {path for path, _text, _tag in allowed_entries}
-        return [path for path in translations.keys() if path not in allowed_paths]
+        return [
+            path
+            for path in translations.keys()
+            if not self._structured_extractor.is_allowed_structured_path(
+                file_path, data, path, translate_notes=self.translate_notes
+            )
+        ]
 
     def _apply_nested_json_translation(self, data: Any, root_path: str, nested_trans: dict):
         """
@@ -2653,8 +2786,8 @@ class JsonParser(BaseParser):
         
         merged = '\n'.join(lines)
         
-        # Re-extract translatable strings to get current positions
-        strings = self._js_tokenizer.extract_translatable_strings(merged)
+        # Re-extract safe sink spans to match extraction indices 1-to-1
+        strings = self._filter_js_strings_by_safe_sinks(merged)
         
         # Apply replacements in reverse order (preserve positions)
         updates_sorted = sorted(updates, key=lambda x: x[1], reverse=True)
@@ -2665,8 +2798,15 @@ class JsonParser(BaseParser):
             start, end, _, quote = strings[js_index]
             merged = self._js_tokenizer.replace_string_at(merged, start, end, quote, trans_text)
         
-        # Split back into lines and update commands
+        # Split back into lines and update commands without truncating overflow lines
         new_lines = merged.split('\n')
+        if len(new_lines) > len(script_cmds):
+            logger.warning(
+                "Script replacement produced %d lines for %d slots at %s; folding overflow onto last line",
+                len(new_lines), len(script_cmds), base_path,
+            )
+            overflow = "; ".join(part for part in new_lines[len(script_cmds) - 1:] if part.strip())
+            new_lines = new_lines[:len(script_cmds) - 1] + [overflow]
         for k, cmd in enumerate(script_cmds):
             if k < len(new_lines):
                 cmd["parameters"][0] = new_lines[k]
@@ -2878,20 +3018,21 @@ class JsonParser(BaseParser):
                 logger.warning(f"Unexpected error accessing path {path}: {e}")
                 return
 
-            if isinstance(current_value, str) and isinstance(value, str):
-                # Check if target is a translated version of script command
+            if last_key != "note" and isinstance(current_value, str) and isinstance(value, str):
+                # Check if target is a translated version of a standalone script call
                 script_pattern = r'(\$gameVariables\.setValue\s*\(\s*\d+\s*,\s*["\'])(.+?)(["\'])\s*\)'
-                current_match = re.search(script_pattern, current_value)
-                value_match = re.search(script_pattern, value)
-                
+                full_script_pattern = script_pattern + r'\s*;?'
+                current_match = re.fullmatch(full_script_pattern, current_value.strip())
+                value_match = re.fullmatch(full_script_pattern, value.strip())
+
                 if current_match and value_match:
-                    # Both are script commands - extract the translated text and apply to current
+                    # Both are single-statement script commands - preserve original formatting
                     translated_text = value_match.group(2)
-                    # Replace only the dialogue part in the current script
                     new_script = re.sub(
                         script_pattern,
                         lambda m: m.group(1) + translated_text + m.group(3) + ')',
-                        current_value
+                        current_value,
+                        count=1,
                     )
                     ref[last_key] = new_script
                     return
@@ -3034,20 +3175,15 @@ class JsonParser(BaseParser):
         """Extract hardcoded translatable strings from JS plugin files."""
         strings = self._filter_js_strings_by_safe_sinks(content, isolate_native=True)
         for idx, (start, end, text, quote) in enumerate(strings):
-            if not text: continue
-            
-            # String must be a sentence or contain non-ascii to be safe
-            has_spaces = ' ' in text.strip()
-            has_non_ascii = any(ord(c) > 127 for c in text)
-            
-            if (has_spaces and len(text.strip()) > 3) or has_non_ascii:
-                if self._is_extractable_runtime_text(text, is_dialogue=True):
-                    path = f"JS_SRC_{idx}"
-                    self.extracted.append((path, text, "system"))
+            if not text or not text.strip():
+                continue
+            if self._is_extractable_runtime_text(text, is_dialogue=True, check_asset_stems=False):
+                path = f"JS_SRC_{idx}"
+                self.extracted.append((path, text, "system"))
 
     def _apply_to_js_source(self, content: str, translations: Dict[str, str]) -> str:
         """Apply translations to a hardcoded JS plugin file."""
-        strings = self._filter_js_strings_by_safe_sinks(content)
+        strings = self._filter_js_strings_by_safe_sinks(content, isolate_native=True)
         sorted_strings = sorted(enumerate(strings), key=lambda x: x[1][0], reverse=True)
         
         result = content
@@ -3111,5 +3247,5 @@ class JsonParser(BaseParser):
                             if isinstance(choice_text, str):
                                 n_params[1] = choice_text
                 j += 1
-            i = j + 1 if j < len(commands) and commands[j].get("code") == 404 else i + 1
+            i += 1
 

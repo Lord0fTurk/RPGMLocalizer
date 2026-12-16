@@ -41,13 +41,13 @@ Item {
         id: bgCard
         anchors.fill: parent
         radius: 10
-        color: root.themeObj ? root.themeObj.bg2 : "#1a1a24"
+        color: Theme.bg2
         border.width: 1
         border.color: {
-            if (root.noticeType === "success") return "#4ade80"
-            if (root.noticeType === "warning") return "#facc15"
-            if (root.noticeType === "error")   return "#f87171"
-            return root.themeObj ? root.themeObj.accent : "#7c6cf8"
+            if (root.noticeType === "success") return Theme.statusSuccess
+            if (root.noticeType === "warning") return Theme.statusWarning
+            if (root.noticeType === "error")   return Theme.statusDanger
+            return Theme.accent
         }
 
         // Accent indicator strip
@@ -78,14 +78,15 @@ Item {
                     text: root.title
                     font.pixelSize: 13
                     font.bold: true
-                    color: root.themeObj ? root.themeObj.textPrimary : "#f0f0ff"
+                    color: Theme.textPrimary
                     Layout.fillWidth: true
                 }
 
                 Text {
-                    text: "✕"
+                    text: Icons.x
+                    font.family: Icons.family
                     font.pixelSize: 11
-                    color: root.themeObj ? root.themeObj.textMuted : "#55556a"
+                    color: Theme.textMuted
                     MouseArea {
                         anchors.fill: parent
                         cursorShape: Qt.PointingHandCursor
@@ -98,7 +99,7 @@ Item {
                 id: txtMsg
                 text: root.message
                 font.pixelSize: 12
-                color: root.themeObj ? root.themeObj.textSecondary : "#9090b8"
+                color: Theme.textSecondary
                 wrapMode: Text.WordWrap
                 textFormat: Text.RichText
                 Layout.fillWidth: true

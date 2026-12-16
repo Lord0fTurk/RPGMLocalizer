@@ -2,6 +2,7 @@ import os
 import shutil
 import time
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager
 import logging
 
@@ -24,7 +25,9 @@ def _ensure_win32_replace():
     return _WIN32_REPLACE
 
 
-def _atomic_replace(src: str, dst: str, retries: int = 3) -> None:
+def _atomic_replace(
+    src: str, dst: str, retries: int = 3, *, before_replace: Callable[[], None] | None = None
+) -> None:
     """Replace *dst* with *src* atomically, with retry for lock contention.
 
     Strategy
@@ -35,6 +38,8 @@ def _atomic_replace(src: str, dst: str, retries: int = 3) -> None:
        exponential backoff (0.1s, 0.2s, 0.4s).
     """
     for attempt in range(retries):
+        if before_replace is not None:
+            before_replace()
         try:
             os.replace(src, dst)
             return
@@ -43,6 +48,8 @@ def _atomic_replace(src: str, dst: str, retries: int = 3) -> None:
             if winerr == _WIN32_SHARING_VIOLATION:
                 _replace = _ensure_win32_replace()
                 if _replace and os.path.exists(dst):
+                    if before_replace is not None:
+                        before_replace()
                     try:
                         # ReplaceFileW(dst, src, backup, flags, ...) — designed
                         # for replacing existing files; handles AV locks better
@@ -65,7 +72,7 @@ def _atomic_replace(src: str, dst: str, retries: int = 3) -> None:
 
 
 @contextmanager
-def safe_write(filepath, mode='w', encoding='utf-8', **kwargs):
+def safe_write(filepath, mode='w', encoding='utf-8', *, before_replace: Callable[[], None] | None = None, **kwargs):
     """
     Safely write to a file using a temporary file + atomic replace.
 
@@ -77,6 +84,7 @@ def safe_write(filepath, mode='w', encoding='utf-8', **kwargs):
         filepath: Path to the target file.
         mode: Open mode ('w', 'wb', …).
         encoding: Encoding for text mode (default: utf-8).
+        before_replace: Optional cancellation check before publishing the temporary file.
         **kwargs: Additional arguments for ``open()``.
     """
     dir_name = os.path.dirname(filepath)
@@ -116,7 +124,7 @@ def safe_write(filepath, mode='w', encoding='utf-8', **kwargs):
             except Exception:
                 pass
 
-        _atomic_replace(temp_path, filepath)
+        _atomic_replace(temp_path, filepath, before_replace=before_replace)
 
     except Exception as e:
         logger.error("Failed to safe_write to %s: %s", filepath, e)

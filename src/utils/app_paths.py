@@ -125,6 +125,12 @@ def normalize_project_name(name: str) -> str:
     return name
 
 
+_GENERIC_PACKAGE_NAMES = frozenset({
+    "rmmz-game", "rmmv-game", "rmmz", "rmmv", "kadokawa/rmmv", "kadokawa/rmmz", "game", "app",
+    "nw", "nwjs", "package", "untitled", "test", "project", "my-game", "mygame",
+})
+
+
 def _extract_title_from_package_json(project_path: Path) -> str | None:
     """Extract game title from MV/MZ package.json."""
     candidates = (project_path / "package.json", project_path / "www" / "package.json")
@@ -134,7 +140,14 @@ def _extract_title_from_package_json(project_path: Path) -> str | None:
         try:
             with open(pkg_file, "r", encoding="utf-8", errors="ignore") as f:
                 data = json.load(f)
-            title = data.get("window", {}).get("title") or data.get("name")
+            window = data.get("window")
+            title = window.get("title") if isinstance(window, dict) else None
+            if not (isinstance(title, str) and title.strip()):
+                # Editor templates ship generic package names shared by thousands of games;
+                # using them as the project id would merge unrelated caches and databases.
+                title = data.get("name")
+                if isinstance(title, str) and title.strip().lower() in _GENERIC_PACKAGE_NAMES:
+                    title = None
             if isinstance(title, str) and title.strip():
                 return title.strip()
         except Exception:

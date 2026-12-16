@@ -18,13 +18,17 @@ All engines share a resilient, unified base that handles:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import html
 import json
 import logging
 import random
 import re
+import time
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from src.core.ai_prompts import build_translation_prompt
 from src.core.constants import (
     AI_DEFAULT_MAX_TOKENS,
     AI_DEFAULT_TEMPERATURE,
@@ -284,8 +288,14 @@ def _parse_scene_batch(
     response_text: str,
     count: int,
     expected_speakers: Optional[List[Optional[str]]] = None,
+    source_texts: Optional[List[str]] = None,
 ) -> List[Optional[str]]:
-    """Parse screenplay dialogue lines from model output, stripping speaker prefixes."""
+    """Parse screenplay dialogue lines from model output, stripping speaker prefixes.
+
+    ``source_texts`` are the original lines: a translated speaker label ("Mother:" -> "Anne:")
+    is only stripped when the source line itself has no colon, otherwise "Listen: we go" or
+    "at 12:30" would lose its own first words. Without them a translated label is kept.
+    """
     results: List[Optional[str]] = [None] * count
     if not response_text:
         return results
@@ -321,9 +331,16 @@ def _parse_scene_batch(
             )
             if spk and content.lower().startswith(f"{spk.lower()}:"):
                 content = content[len(spk) + 1:].strip()
-            elif ":" in content and spk:
+            elif ":" in content and spk and not (
+                source_texts is not None and idx < len(source_texts) and ":" in (source_texts[idx] or "")
+            ):
                 parts = content.split(":", 1)
-                if len(parts) == 2 and len(parts[0].strip()) <= 30 and not any(p in parts[0] for p in ("⟦", "<", "[", "{", "\\")):
+                if (
+                    source_texts is not None
+                    and len(parts) == 2
+                    and len(parts[0].strip()) <= 30
+                    and not any(p in parts[0] for p in ("⟦", "<", "[", "{", "\\"))
+                ):
                     content = parts[1].strip()
 
             results[idx] = content
@@ -347,11 +364,22 @@ def _parse_xml_batch(xml_text: str, count: int) -> List[Optional[str]]:
             root = ET.fromstring(xml_block)
             for item in root.findall("item"):
                 idx_str = item.get("id")
-                if idx_str is not None and item.text is not None:
-                    try:
-                        results[int(idx_str)] = item.text
-                    except (ValueError, IndexError):
-                        pass
+                if idx_str is None:
+                    continue
+                # Models often emit protected tags (<ph id="N">..</ph>) unescaped; ElementTree
+                # then parses them as children and item.text alone would drop everything after
+                # the first tag. Re-serialize the children so the full inner content survives.
+                inner = item.text or ""
+                if len(item):
+                    inner += html.unescape("".join(ET.tostring(child, encoding="unicode") for child in item))
+                if not inner:
+                    continue
+                try:
+                    idx = int(idx_str)
+                except ValueError:
+                    continue
+                if 0 <= idx < count:
+                    results[idx] = inner
             return results
     except ET.ParseError:
         pass
@@ -467,6 +495,10 @@ def _jitter_sleep(base: float, attempt: int, cap: float = 60.0) -> float:
 # ─────────────────────────────────────────────────────────────────────────────
 # AsyncBaseAITranslator
 # ─────────────────────────────────────────────────────────────────────────────
+# The outcome of the latest _call_api is task-local: parallel requests must not read each other's.
+_CALL_OUTCOME: contextvars.ContextVar[Dict[str, Any]] = contextvars.ContextVar("rpgm_ai_call_outcome")
+
+
 class AsyncBaseAITranslator(BaseTranslator):
     """
     Shared async base for OpenAI-compatible LLM translation engines.
@@ -511,6 +543,11 @@ class AsyncBaseAITranslator(BaseTranslator):
         self.endpoint = (self._base_url.rstrip("/") + "/chat/completions") if self._base_url else "https://api.openai.com/v1/chat/completions"
         self.model = self._model
 
+        # Learned from server answers (see _learn_sampling_rejection) and shared by parallel requests.
+        self._temperature_rejected: bool = False
+        self._token_param_override: Optional[str] = None
+        self._cooldown_until: float = 0.0
+
         self._model_profile: Optional[str] = resolve_model_profile(config_manager, self._model)
         if self._model_profile == "hy_mt2":
             self.logger.info(
@@ -536,6 +573,11 @@ class AsyncBaseAITranslator(BaseTranslator):
 
     def _is_hy_mt2(self) -> bool:
         return self._model_profile == "hy_mt2"
+
+    def _custom_prompt(self) -> str:
+        """The user's own system prompt (role/style only), or an empty string."""
+        settings = getattr(self.config_manager, "translation_settings", None) if self.config_manager else None
+        return (getattr(settings, "ai_custom_system_prompt", "") or "").strip()
 
     def _get_sampling_kwargs(self) -> Dict[str, Any]:
         if self._is_hy_mt2():
@@ -639,6 +681,83 @@ class AsyncBaseAITranslator(BaseTranslator):
             '{"translations": [{"id": integer, "translated_text": string}]}'
         )
 
+    _REASONING_MODEL_RE = re.compile(r"^(o\d|gpt-5)", re.IGNORECASE)
+
+    def _is_official_openai_endpoint(self) -> bool:
+        base = str(self._base_url or "").lower()
+        return type(self).__name__ == "OpenAITranslator" and (not base or "api.openai.com" in base)
+
+    def _token_limit_param(self) -> str:
+        """Name of the output-limit field this endpoint accepts."""
+        if self._token_param_override:
+            return self._token_param_override
+        # api.openai.com takes max_completion_tokens on current chat models; compatible
+        # servers (DeepSeek, Ollama, LM Studio...) keep max_tokens unless they say otherwise.
+        return "max_completion_tokens" if self._is_official_openai_endpoint() else "max_tokens"
+
+    def _omits_temperature(self) -> bool:
+        if self._temperature_rejected:
+            return True
+        return self._is_official_openai_endpoint() and bool(self._REASONING_MODEL_RE.match(self._model or ""))
+
+    def _learn_sampling_rejection(self, exc: Exception) -> bool:
+        """After a 400, adapt temperature / token-limit fields to what the server said.
+
+        Returns True when something changed and the request is worth repeating.
+        """
+        text = str(exc).lower()
+        if "temperature" in text and not self._omits_temperature():
+            self._temperature_rejected = True
+            self.logger.warning(f"[{self.__class__.__name__}] Model refuses a custom temperature (400). Retrying without it.")
+            return True
+        if "max_completion_tokens" in text and self._token_limit_param() == "max_tokens":
+            self._token_param_override = "max_completion_tokens"
+            self.logger.warning(f"[{self.__class__.__name__}] Server wants max_completion_tokens (400). Retrying with it.")
+            return True
+        if "max_completion_tokens" in text and "unsupported" in text and self._token_limit_param() == "max_completion_tokens":
+            self._token_param_override = "max_tokens"
+            self.logger.warning(f"[{self.__class__.__name__}] Server wants max_tokens (400). Retrying with it.")
+            return True
+        return False
+
+    def _set_call_outcome(
+        self, *, content_filtered: bool = False, quota_exceeded: bool = False, error: Optional[str] = None
+    ) -> None:
+        _CALL_OUTCOME.set(
+            {"content_filtered": content_filtered, "quota_exceeded": quota_exceeded, "error": error}
+        )
+
+    @property
+    def _last_call_error(self) -> Optional[str]:
+        return _CALL_OUTCOME.get({}).get("error")
+
+    @property
+    def _last_call_content_filtered(self) -> bool:
+        return bool(_CALL_OUTCOME.get({}).get("content_filtered"))
+
+    @property
+    def _last_call_quota_exceeded(self) -> bool:
+        return bool(_CALL_OUTCOME.get({}).get("quota_exceeded"))
+
+    def _start_cooldown(self, seconds: float) -> None:
+        """Pause every request after a 429 and say so once, instead of hammering the limit."""
+        now = time.monotonic()
+        already_waiting = self._cooldown_until > now
+        self._cooldown_until = max(self._cooldown_until, now + seconds)
+        if not already_waiting and seconds >= 5:
+            self.logger.warning(
+                f"[{self.__class__.__name__}] The AI provider is rate limiting model '{self._model}'. "
+                f"Waiting {int(round(seconds))} seconds."
+            )
+
+    async def _wait_for_cooldown(self) -> None:
+        while True:
+            remaining = self._cooldown_until - time.monotonic()
+            stop = getattr(self, "should_stop_callback", None)
+            if remaining <= 0 or (stop and stop()):
+                return
+            await asyncio.sleep(min(remaining, 0.5))
+
     async def _call_api(
         self,
         system_prompt: Optional[str],
@@ -650,6 +769,7 @@ class AsyncBaseAITranslator(BaseTranslator):
         """Execute API request with retry, jitter backoff, and layered 400 fallbacks."""
         client = self._get_client()
         retries = self._get_retry_count()
+        self._set_call_outcome()
 
         for attempt in range(retries + 1):
             try:
@@ -661,9 +781,10 @@ class AsyncBaseAITranslator(BaseTranslator):
                 kwargs: Dict[str, Any] = {
                     "model": self._model,
                     "messages": messages,
-                    "temperature": self._get_temperature(),
-                    "max_tokens": self._get_max_tokens(),
+                    self._token_limit_param(): self._get_max_tokens(),
                 }
+                if not self._omits_temperature():
+                    kwargs["temperature"] = self._get_temperature()
                 if top_p is not None:
                     kwargs["top_p"] = top_p
                 if extra_body is not None:
@@ -678,16 +799,34 @@ class AsyncBaseAITranslator(BaseTranslator):
                         },
                     }
 
+                await self._wait_for_cooldown()
                 response = await client.chat.completions.create(**kwargs)
                 finish_reason = response.choices[0].finish_reason
                 if finish_reason == "content_filter":
                     self.logger.warning(
                         f"[{self.__class__.__name__}] Content filter triggered. Returning original text."
                     )
+                    self._set_call_outcome(content_filtered=True)
+                    return None
                 content = response.choices[0].message.content or None
+                if not content:
+                    self._set_call_outcome(error="Empty response from AI model")
+                elif finish_reason == "length":
+                    self.logger.warning(
+                        f"[{self.__class__.__name__}] Response cut off at the token limit; "
+                        "raise the max tokens setting or lower the batch size."
+                    )
                 return content
 
             except Exception as exc:
+                if (
+                    _OPENAI_AVAILABLE and APIStatusError and isinstance(exc, APIStatusError)
+                    and exc.status_code == 400 and self._learn_sampling_rejection(exc)
+                ):
+                    return await self._call_api(
+                        system_prompt, user_content,
+                        use_json_schema=use_json_schema, top_p=top_p, extra_body=extra_body,
+                    )
                 if _OPENAI_AVAILABLE and APIStatusError and isinstance(exc, APIStatusError) and exc.status_code == 400:
                     if extra_body is not None:
                         self.logger.warning(
@@ -721,25 +860,53 @@ class AsyncBaseAITranslator(BaseTranslator):
                         except Exception:
                             pass
                         if status == 429:
+                            # OpenAI reports an empty account as a 429 too: waiting will not help.
                             is_quota = True
-                            is_retryable = True
+                            is_retryable = "insufficient_quota" not in str(exc)
                         elif status in (500, 502, 503, 504):
                             is_retryable = True
                     elif APITimeoutError and isinstance(exc, (APITimeoutError, APIConnectionError)):
                         is_retryable = True
 
-                if not is_retryable and not is_quota:
-                    self.logger.error(f"[{self.__class__.__name__}] Non-retryable error: {exc}")
+                err_text = self._describe_api_error(exc)
+                out_of_credit = (
+                    "insufficient_quota" in str(exc)
+                    or (_OPENAI_AVAILABLE and APIStatusError and isinstance(exc, APIStatusError) and exc.status_code == 402)
+                )
+
+                if out_of_credit or (not is_retryable and not is_quota):
+                    self.logger.error(f"[{self.__class__.__name__}] Non-retryable error: {err_text}")
+                    self._set_call_outcome(quota_exceeded=out_of_credit, error=err_text)
                     return None
 
                 if attempt >= retries:
-                    self.logger.warning(f"[{self.__class__.__name__}] Exhausted retries ({retries}): {exc}")
+                    self.logger.warning(f"[{self.__class__.__name__}] Exhausted retries ({retries}): {err_text}")
+                    self._set_call_outcome(error=err_text)
                     return None
 
                 wait = retry_after if retry_after else _jitter_sleep(2.0, attempt)
-                await asyncio.sleep(wait)
+                self.logger.warning(f"[{self.__class__.__name__}] Retry {attempt + 1}/{retries} in {wait:.1f}s: {err_text}")
+                if is_quota:
+                    self._start_cooldown(wait)  # the next attempt (here and in parallel requests) waits it out
+                else:
+                    await asyncio.sleep(wait)
 
+        self._set_call_outcome(error="API call failed")
         return None
+
+    def _describe_api_error(self, exc: Exception) -> str:
+        """A short, actionable description of an API failure."""
+        status = getattr(exc, "status_code", None) if _OPENAI_AVAILABLE and APIStatusError and isinstance(exc, APIStatusError) else None
+        detail = str(exc) or type(exc).__name__
+        if status == 401:
+            return f"HTTP 401 (invalid or missing API key): {detail}"
+        if status == 402 or "insufficient_quota" in detail:
+            return f"No credit left on the AI account: {detail}"
+        if status == 404:
+            return f"HTTP 404 (model '{self._model}' not found on the server): {detail}"
+        if _OPENAI_AVAILABLE and APIConnectionError and isinstance(exc, APIConnectionError) and not isinstance(exc, APITimeoutError):
+            return f"Could not connect to '{self._base_url or 'OpenAI'}' (is the server running?): {detail}"
+        return detail
 
     async def translate_single(self, request: TranslationRequest | Dict[str, Any]) -> TranslationResult:
         """Translate a single segment with syntax protection and recovery."""
@@ -798,33 +965,24 @@ class AsyncBaseAITranslator(BaseTranslator):
             if self.config_manager and hasattr(self.config_manager, "translation_settings"):
                 custom_prompt = getattr(self.config_manager.translation_settings, "ai_custom_system_prompt", None)
 
-            if custom_prompt and custom_prompt.strip():
-                system_prompt = (
-                    custom_prompt.strip()
-                    + "\n\nImportant: You must strictly preserve all placeholders like __PH_0__, <ph id=\"N\">...</ph>, \\V[n], \\C[n] exactly."
-                )
-            else:
-                system_prompt = (
-                    "You are a professional RPG Maker video game translator. "
-                    f"Translate dialogue and UI text from {src_name} to {tgt_name}. "
-                    "Strictly preserve ALL escape codes, control codes, and placeholders exactly: "
-                    '<ph id="N">...</ph>, __PH_0__, \\V[n], \\N[n], \\C[n], \\I[n], \\G, <WordWrap>. '
-                    "Maintain the tone, style, and character voice of the original. "
-                    "Return only the translated text without explanations."
-                )
+            system_prompt = build_translation_prompt(
+                src_name, tgt_name, "single", xml_placeholders=xml_mode, custom_prompt=custom_prompt or "",
+            )
             user_content = mapped_protected
 
         async with self._get_semaphore():
             response = await self._call_api(system_prompt, user_content, **self._get_sampling_kwargs())
 
         if response is None:
+            blocked = self._last_call_content_filtered
             return TranslationResult(
                 original_text=source_text,
                 translated_text=source_text,
                 source_lang=src_lang,
                 target_lang=tgt_lang,
                 engine=self._engine,
-                success=True,
+                success=blocked,
+                error=None if blocked else (self._last_call_error or "AI request failed"),
                 metadata={**metadata, "skipped": True},
             )
 
@@ -976,16 +1134,9 @@ class AsyncBaseAITranslator(BaseTranslator):
                     )
                     user_content = instruction + _build_scene_batch(protected_list, speakers_list)
                 else:
-                    system_prompt = (
-                        "You are an expert RPG Maker video game translator. "
-                        f"Translate the following scene dialogue from {src_label} to {tgt_label}. "
-                        "Maintain character voice, emotional context, and natural dialogue flow.\n\n"
-                        "Strict Rules:\n"
-                        "1) Preserve ALL escape codes and placeholders (\\V[n], \\C[n], \\I[n], <WordWrap>, __PH_0__) exactly.\n"
-                        "2) Return each line with its exact index tag matching input: [0] Translated text\n"
-                        "3) Do NOT translate or include the speaker's name in your output line.\n"
-                        "4) Do NOT skip any lines or merge lines.\n"
-                        "5) Do NOT add commentary or code fences."
+                    system_prompt = build_translation_prompt(
+                        src_label, tgt_label, "scene", xml_placeholders=chunk_xml_mode,
+                        custom_prompt=self._custom_prompt(),
                     )
                     user_content = _build_scene_batch(protected_list, speakers_list)
             elif batch_format == "xml":
@@ -1002,13 +1153,9 @@ class AsyncBaseAITranslator(BaseTranslator):
                     )
                     user_content = instruction + _build_xml_batch(protected_list)
                 else:
-                    system_prompt = (
-                        "You are a professional RPG Maker game translator. "
-                        f"Translate each text item from {src_label} to {tgt_label}. "
-                        "Strict Rules:\n"
-                        '1) Preserve the exact XML structure: <translations><item id="N">Translated text</item></translations>\n'
-                        "2) Preserve ALL escape codes and placeholders (\\V[n], \\C[n], \\I[n], <WordWrap>, __PH_0__) exactly.\n"
-                        "3) Do NOT add commentary or code fences."
+                    system_prompt = build_translation_prompt(
+                        src_label, tgt_label, "xml", xml_placeholders=chunk_xml_mode,
+                        custom_prompt=self._custom_prompt(),
                     )
                     user_content = _build_xml_batch(protected_list)
             else:
@@ -1020,11 +1167,9 @@ class AsyncBaseAITranslator(BaseTranslator):
                     system_prompt = None
                     user_content = self._build_hy_mt2_batch_prompt(src_label, tgt_label) + "\n\n" + _build_json_batch(protected_list)
                 else:
-                    system_prompt = (
-                        "You are a professional RPG Maker video game translator. "
-                        f"Translate text segments from {src_label} to {tgt_label}. "
-                        "Preserve all control codes, variables, and placeholders (\\V[n], \\C[n], \\I[n], __PH_0__) exactly. "
-                        'Respond strictly with JSON matching: {"translations": [{"id": integer, "translated_text": string}]}.'
+                    system_prompt = build_translation_prompt(
+                        src_label, tgt_label, "json", xml_placeholders=chunk_xml_mode,
+                        custom_prompt=self._custom_prompt(),
                     )
                     user_content = _build_json_batch(protected_list)
 
@@ -1036,6 +1181,8 @@ class AsyncBaseAITranslator(BaseTranslator):
                 )
 
             if response is None:
+                blocked = self._last_call_content_filtered
+                call_error = self._last_call_error or "AI request failed"
                 for idx_in_chunk, (orig_idx, req) in enumerate(chunk):
                     orig = source_list[idx_in_chunk]
                     results[orig_idx] = TranslationResult(
@@ -1044,13 +1191,14 @@ class AsyncBaseAITranslator(BaseTranslator):
                         source_lang=sl_list[idx_in_chunk],
                         target_lang=tl_list[idx_in_chunk],
                         engine=self._engine,
-                        success=True,
+                        success=blocked,
+                        error=None if blocked else call_error,
                         metadata={**meta_list[idx_in_chunk], "skipped": True},
                     )
                 return
 
             if batch_format == "scene":
-                parsed = _parse_scene_batch(response, len(chunk), speakers_list)
+                parsed = _parse_scene_batch(response, len(chunk), speakers_list, source_list)
                 if all(x is None for x in parsed):
                     parsed = _parse_json_batch(response, len(chunk))
                     if all(x is None for x in parsed):
@@ -1060,13 +1208,13 @@ class AsyncBaseAITranslator(BaseTranslator):
                 if all(x is None for x in parsed):
                     parsed = _parse_json_batch(response, len(chunk))
                     if all(x is None for x in parsed):
-                        parsed = _parse_scene_batch(response, len(chunk), speakers_list)
+                        parsed = _parse_scene_batch(response, len(chunk), speakers_list, source_list)
             else:
                 parsed = _parse_json_batch(response, len(chunk))
                 if all(x is None for x in parsed):
                     parsed = _parse_xml_batch(response, len(chunk))
                     if all(x is None for x in parsed):
-                        parsed = _parse_scene_batch(response, len(chunk), speakers_list)
+                        parsed = _parse_scene_batch(response, len(chunk), speakers_list, source_list)
 
             for idx_in_chunk, (orig_idx, req) in enumerate(chunk):
                 src_text = source_list[idx_in_chunk]
@@ -1336,26 +1484,6 @@ def _build_gemini_thinking_config(model_name: str = "") -> Optional[Any]:
     return None
 
 
-_GEMINI_BATCH_SYSTEM_PROMPT = (
-    "You are a professional game translator. "
-    "Translate game dialogue and UI text from {src} to {tgt}. "
-    "Rules: "
-    "1) Preserve ALL special tokens/tags exactly: XML tags like <ph id=\"N\">...</ph>, [variable], {{tag}}, \\C[n], \\V[n]. "
-    "2) Maintain the tone, register, style, and natural flow of the dialogue. "
-    "3) You will receive an XML block with numbered <item id=\"...\"> elements. "
-    "Return the EXACT SAME XML structure with the translated text inside each <item>. "
-    "Do NOT add markdown code ticks (```xml), explanations, notes, or extra content outside the XML."
-)
-
-_GEMINI_SINGLE_SYSTEM_PROMPT = (
-    "You are a professional game translator. "
-    "Translate game dialogue and UI text from {src} to {tgt}. "
-    "Preserve ALL special placeholders and tags exactly: <ph id=\"N\">...</ph>, [variable], {{tag}}, \\C[n], \\V[n]. "
-    "Maintain the tone, register, and style of the original. "
-    "Return ONLY the translated text without explanations, markdown ticks, or surrounding quotes."
-)
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # GeminiTranslator — Google Gemini (official google-genai SDK & legacy)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1544,7 +1672,7 @@ class GeminiTranslator(BaseTranslator):
         tgt_name = _SUPPORTED_LANGUAGES.get(tgt_lang, tgt_lang)
         protected, placeholders = protect_rpgm_syntax(src_text)
 
-        system_instruction = _GEMINI_SINGLE_SYSTEM_PROMPT.format(src=src_name, tgt=tgt_name)
+        system_instruction = build_translation_prompt(src_name, tgt_name, "single", xml_placeholders=True)
         prompt = f"Translate the following text from {src_name} to {tgt_name}:\n{protected}"
 
         async with self._semaphore:
@@ -1636,12 +1764,26 @@ class GeminiTranslator(BaseTranslator):
         requests: Sequence[TranslationRequest | Dict[str, Any]],
         progress_callback: Optional[Any] = None,
     ) -> List[TranslationResult]:
-        """Translate a batch of texts using token-efficient XML batching.
-        Reduces API calls by up to 15x, eliminating Free Tier RPM rate limiting.
+        """Split *requests* into ``batch_size`` chunks and translate them concurrently.
+
+        A single oversized XML request exceeds the model's output limit, so every chunk
+        is sent separately; the semaphore inside ``_translate_chunk`` bounds concurrency.
         """
         if not requests:
             return []
+        size = max(1, self._batch_size)
+        chunks = [list(requests[i:i + size]) for i in range(0, len(requests), size)]
+        chunk_results = await asyncio.gather(
+            *(self._translate_chunk(chunk, progress_callback) for chunk in chunks)
+        )
+        return [res for part in chunk_results for res in part]
 
+    async def _translate_chunk(
+        self,
+        requests: Sequence[TranslationRequest | Dict[str, Any]],
+        progress_callback: Optional[Any] = None,
+    ) -> List[TranslationResult]:
+        """Translate one chunk of texts using token-efficient XML batching."""
         if len(requests) == 1:
             res = await self.translate_single(requests[0])
             self.notify_progress(progress_callback, 1)
@@ -1649,8 +1791,9 @@ class GeminiTranslator(BaseTranslator):
 
         first_req = requests[0]
         if isinstance(first_req, dict):
-            src_lang = first_req.get("source_lang", "auto")
-            tgt_lang = first_req.get("target_lang", "en")
+            first_meta = first_req.get("metadata") or {}
+            src_lang = first_req.get("source_lang") or first_meta.get("source_lang") or "auto"
+            tgt_lang = first_req.get("target_lang") or first_meta.get("target_lang") or "en"
         else:
             src_lang = first_req.source_lang or "auto"
             tgt_lang = first_req.target_lang or "en"
@@ -1671,7 +1814,7 @@ class GeminiTranslator(BaseTranslator):
             placeholders_list.append(ph)
 
         xml_batch = _build_xml_batch(protected_texts)
-        system_instruction = _GEMINI_BATCH_SYSTEM_PROMPT.format(src=src_name, tgt=tgt_name)
+        system_instruction = build_translation_prompt(src_name, tgt_name, "xml", xml_placeholders=True)
         batch_max_tokens = min(8192, max(2048, len(requests) * 200))
 
         parsed_translations: Optional[List[Optional[str]]] = None

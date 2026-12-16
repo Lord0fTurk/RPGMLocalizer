@@ -143,22 +143,33 @@ class BaseParser(QObject, metaclass=ParserMeta):
             'width', 'height', 'opacity', 'scale', 'blend',
             'x', 'y', 'z', 'id', 'index', 'code'
         }
-        if lower_trimmed in technical_keywords:
+        if not is_dialogue and lower_trimmed in technical_keywords:
             return False
 
         # 3. Ignore paths (contain slashes and no spaces)
         if ('/' in trimmed or '\\' in trimmed) and ' ' not in trimmed:
             # Special case for RPG Maker escape codes (\C[0], \V[n], \^) which are NOT paths.
-            # Dialogue text is never a file path, so bypass this check entirely for dialogue.
-            if '\\' in trimmed and ('[' in trimmed or len(trimmed) < 4 or is_dialogue):
+            # Also allow short UI/choice pairs like "Yes/No", "HP/MP", "On/Off" in dialogue context.
+            is_escape_code = '\\' in trimmed and ('[' in trimmed or len(trimmed) < 4 or is_dialogue)
+            is_dialogue_pair = (
+                is_dialogue
+                and '\\' not in trimmed
+                and trimmed.count('/') == 1
+                and not lower_trimmed.startswith((
+                    'img/', 'audio/', 'movies/', 'fonts/', 'js/', 'data/',
+                    'graphics/', 'pictures/', 'www/',
+                ))
+                and re.fullmatch(r"[^\s/]{1,20}/[^\s/]{1,20}", trimmed) is not None
+            )
+            if is_escape_code or is_dialogue_pair:
                 pass
             else:
                 return False
         
         # 4. Ignore Asset Names and Resource Keys
         if ' ' not in trimmed:
-            # RPG Maker Asset Prefixes: $BigChar, !Door (only if no spaces)
-            if trimmed.startswith(('$', '!')):
+            # RPG Maker Asset Prefixes: $BigChar, !Door (only if no spaces, non-dialogue)
+            if not is_dialogue and trimmed.startswith(('$', '!')):
                 return False
                 
             # Allow if it contains non-ASCII characters (likely localized text even if single word/no spaces)

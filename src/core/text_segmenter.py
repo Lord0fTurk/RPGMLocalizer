@@ -45,13 +45,14 @@ _TSS_SCRUB_RE = re.compile(
 # ---------------------------------------------------------------------------
 # Code pattern — reuse the battle-tested regex from syntax_guard_rpgm
 # ---------------------------------------------------------------------------
-# This is the same set of patterns used by the old 4-phase protection system.
-# The order is: most specific → least specific so that longer patterns match
-# before shorter substrings.
-_PROTECT_PATTERN_STR = (
+# This is the canonical RPG Maker / WOLF code pattern used across segmentation,
+# token protection, quality checks, and editor validation. Ordered most-specific first.
+RPGM_CODE_PATTERN_STR = (
     r'(\[\[.*?\]\]|'                     # [[escaped]]
     r'\{\{.*?\}\}|'                      # {{escaped}}
+    r'〈TERM_\d+〉|'                     # Glossary placeholders
     r'\\(?:[cCiIpPfFwWvVnNoOaAhHxXyY]|fs|fn|oc|ow|hc|ac|px|py|wc|tt|bg|cself|sself|self|cdb|udb|sdb|space|sysS|syss|sys|r)\[(?:[^\[\]]*|\[[^\[\]]*\])*\]|'  # Nested brackets like \C[\V[1]], \cself[66], \self[1], \cdb[0:1:0], \sys[10]
+    r'\\(?:REM_[A-Za-z0-9_]+|RLI)\[[^\]]*\]|'  # Remtairy loc & language-icon tags (\REM_DESC[...], \RLI[N])
     r'\\c\[\d+\]|'                       # \c[n] - color
     r'\\C\[\d+\]|'                       # \C[n] - color (uppercase)
     r'\\i\[\d+\]|'                       # \i[n] - icon
@@ -59,8 +60,7 @@ _PROTECT_PATTERN_STR = (
     r'\\p\[\d+\]|'                       # \p[n] - party member name
     r'\\P\[[^\]]+\]|'                    # \P[var] - player variable
     r'\\f\[[^\]]+\]|'                    # \f[filename] - face image
-    r'\\n<[^>]+>|'                       # \n<name> - nameplate
-    r'\\[Nn][Cc]<[^>]+>|'                # \NC<text>/\nc<text> - Yanfly name window
+    r'\\(?:[Nn][Aa][Mm][Ee]|[Nn][CcRr]?)<[^>]+>|'  # \n<>, \N<>, \nc<>, \nr<>, \name<> speaker wrappers
     r'\\[Ww]\[\d+\]|'                    # \W[n]/\w[n] - wait frames
     r'\\[Ff][Bb]|'                       # \FB/\fb - font bold toggle
     r'\\[Ff][Ii]|'                       # \FI/\fi - font italic toggle
@@ -83,15 +83,17 @@ _PROTECT_PATTERN_STR = (
     r'\\[Pp][Oo][Pp]\[[^\]]*\]|'        # \pop[...] - popup
     r'\\[Ww][Oo][Rr][Dd][Ww][Rr][Aa][Pp]\[[^\]]*\]|'  # \WordWrap[...]
     r'\\msghnd|'                         # \msghnd
-    r'\\[{}.<>!gG$\\nip^;|]|'            # Simple escapes (incl. \G currency, \| wait)
+    r'\\[{}.<>!#gG$\\nip^;|]|'           # Simple escapes (incl. \G currency, \| wait, \# Remtairy)
     r'\b(?:if|en|req|cond|eval)\s*\((?:[^()\n]|\([^()\n]*\))+\)|'  # Choice condition plugins: if(s[1]), en(v[2]>=10)
     r'\b[vsVS]\[\d+\]|'                 # Variable/switch references: v[2], s[10]
     r'</?[a-zA-Z][a-zA-Z0-9_\s:-]*>|'    # XML/plugin tags: <WordWrap>, <ChoiceHelp>, <page condition>
     r'\[(?:sad|happy|angry|sweat|confused|smirk|evil|thinking|doubt|grin|NOTE|custom)\d*\]|'  # Flavor tags
-    r'\[[^\[\]]+\])'                     # Generic [variable]
+    r'(?<!\w)%[1-9](?!\d))'              # Engine format parameters (%1..%9, not %50/%100)
 )
+_PROTECT_PATTERN_STR = RPGM_CODE_PATTERN_STR
 
-_CODE_RE = re.compile(_PROTECT_PATTERN_STR)
+_CODE_RE = re.compile(RPGM_CODE_PATTERN_STR)
+_SPEAKER_WRAPPER_RE = re.compile(r'^(\\(?:name|n[cr]?|N)<)(.*)(>)$', re.IGNORECASE | re.DOTALL)
 
 # ---------------------------------------------------------------------------
 # Segment types
@@ -114,11 +116,13 @@ class Segment:
 # Core API
 # ---------------------------------------------------------------------------
 
-def segment_text(text: str) -> List[Segment]:
+def segment_text(text: str, *, merge_adjacent_codes: bool = True) -> List[Segment]:
     """Split *text* into alternating TEXT/CODE segments.
 
-    Returns a list that strictly alternates TEXT → CODE → TEXT → CODE …
-    (or a single TEXT segment when there are no codes).
+    When *merge_adjacent_codes* is True, consecutive CODE segments are merged into
+    a single CODE run so TEXT parts remain separated cleanly for batch translation.
+    Speaker wrappers (`\\n<...>`, `\\nc<...>`, `\\nr<...>`, `\\N<...>`, `\\name<...>`)
+    are recursively split so speaker names remain translatable TEXT.
     """
     if not text:
         return [Segment(SegmentType.TEXT, "")]
@@ -130,8 +134,22 @@ def segment_text(text: str) -> List[Segment]:
         # TEXT before this code
         if m.start() > pos:
             _append_text(segments, text[pos:m.start()])
-        # CODE
-        _append_code(segments, m.group(0))
+
+        raw = m.group(0)
+        wrapper = _SPEAKER_WRAPPER_RE.match(raw)
+        if wrapper:
+            open_tag, inner, close_tag = wrapper.groups()
+            _append_code(segments, open_tag, merge_adjacent=merge_adjacent_codes)
+            if inner:
+                for child in segment_text(inner, merge_adjacent_codes=merge_adjacent_codes):
+                    if child.type == SegmentType.TEXT:
+                        _append_text(segments, child.content)
+                    else:
+                        _append_code(segments, child.content, merge_adjacent=merge_adjacent_codes)
+            _append_code(segments, close_tag, merge_adjacent=merge_adjacent_codes)
+        else:
+            _append_code(segments, raw, merge_adjacent=merge_adjacent_codes)
+
         pos = m.end()
 
     # Remaining TEXT after the last code
@@ -166,7 +184,7 @@ def reassemble(translated_clean: str, segments: List[Segment]) -> str:
     """
     text_count = sum(1 for s in segments if s.type == SegmentType.TEXT)
     if text_count == 0:
-        return _TSS_SCRUB_RE.sub("", translated_clean).strip()
+        return "".join(s.content for s in segments)
 
     parts = _split_clean(translated_clean, text_count)
 
@@ -199,20 +217,22 @@ def _append_text(segments: List[Segment], content: str) -> None:
         segments.append(Segment(SegmentType.TEXT, content))
 
 
-def _append_code(segments: List[Segment], content: str) -> None:
-    if segments and segments[-1].type == SegmentType.CODE:
+def _append_code(segments: List[Segment], content: str, *, merge_adjacent: bool = True) -> None:
+    if merge_adjacent and segments and segments[-1].type == SegmentType.CODE:
         segments[-1].content += content
     else:
         segments.append(Segment(SegmentType.CODE, content))
 
 
 def _split_clean(text: str, expected: int) -> List[str]:
-    parts = _TSS_CANONICAL_RE.split(text)
-    parts = [p for p in parts if p != ""]
-    if len(parts) >= expected:
-        return parts[:expected]
-    if parts:
-        return parts
+    raw_parts = _TSS_CANONICAL_RE.split(text)
+    if len(raw_parts) == expected:
+        return raw_parts
+    non_empty = [p for p in raw_parts if p != ""]
+    if len(non_empty) >= expected:
+        return non_empty[:expected]
+    if non_empty:
+        return non_empty
     return [text]
 
 

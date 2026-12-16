@@ -1,8 +1,8 @@
 import logging
-import json
 import os
 import shutil
 import sys
+import threading
 import time
 import webbrowser
 from typing import Any, Dict
@@ -12,7 +12,9 @@ from PyQt6.QtGui import QDesktopServices, QIcon
 from PyQt6.QtWidgets import QApplication, QFileDialog, QSystemTrayIcon, QStyle
 
 from src.core.enums import PipelineStage
+from src.core.patcher import PatchManager, resolve_mv_mz_web_root
 from src.core.translation_pipeline import TranslationPipeline
+from src.core.translation_quality import quality_issue_key, read_quality_issues
 from src.utils.app_paths import get_cache_dir, get_project_id
 from src.utils.paths import existing_resource_path, local_path_from_url
 from src.backend.settings_backend import SettingsBackend
@@ -27,6 +29,7 @@ class AppBackend(QObject):
     """QObject backend bridge connecting QML UI to TranslationPipeline worker thread."""
 
     isRunningChanged = pyqtSignal()
+    isStoppingChanged = pyqtSignal()
     projectPathChanged = pyqtSignal(str)
     detectedEngineChanged = pyqtSignal(str)
     detectedEngineCodeChanged = pyqtSignal(str)
@@ -38,6 +41,8 @@ class AppBackend(QObject):
     cacheAboutToBeCleared = pyqtSignal()
     cacheCleared = pyqtSignal()
     qualityIssuesChanged = pyqtSignal()
+    patchStatusChanged = pyqtSignal()
+    _patchHashesVerified = pyqtSignal(int, str, int)
 
     def __init__(self, settings_backend: SettingsBackend, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -47,6 +52,7 @@ class AppBackend(QObject):
         self._thread: QThread | None = None
         self._pipeline: TranslationPipeline | None = None
         self._is_running: bool = False
+        self._is_stopping: bool = False
 
         self._progress_current: int = 0
         self._progress_total: int = 0
@@ -57,10 +63,22 @@ class AppBackend(QObject):
         self._stage_text: str = "Idle"
         self._quality_issues: list[dict[str, str]] = []
         self._retry_review_only = False
+        self._review_selection: set[tuple[str, str]] | None = None
+        self._loaded_quality_scope = ("", "")
+        self._patch_runtime_loaded = False
+        self._patch_unmatched_locales: list[str] = []
+        self._patch_installed: bool = False
+        self._patch_file_count: int = 0
+        self._patch_target_lang: str = ""
+        self._patch_stale_count: int = 0
+        self._patch_verify_generation: int = 0
+        self._patchHashesVerified.connect(self._on_patch_hashes_verified, Qt.ConnectionType.QueuedConnection)
 
         self._project_path: str = str(self.settings_backend.projectPath or "")
         self._detected_engine, self._detected_engine_code = self._detect_engine_type(self._project_path)
         self._load_quality_issues()
+        self.settings_backend.settingsChanged.connect(self._refresh_quality_scope)
+        self._refresh_patch_status()
         self._tray_icon: QSystemTrayIcon | None = None
         self._init_tray()
 
@@ -95,6 +113,11 @@ class AppBackend(QObject):
     @pyqtProperty(bool, notify=isRunningChanged)
     def isRunning(self) -> bool:
         return self._is_running
+
+    @pyqtProperty(bool, notify=isStoppingChanged)
+    def isStopping(self) -> bool:
+        """True after the user pressed Stop and until the pipeline has wound down."""
+        return self._is_stopping
 
     @pyqtProperty(str, constant=True)
     def appIconUrl(self) -> str:
@@ -139,13 +162,19 @@ class AppBackend(QObject):
         return os.fspath(get_cache_dir(project_id=project_id, target_lang=self.settings_backend.targetLang) / "quality_review.json")
 
     def _load_quality_issues(self) -> None:
-        try:
-            with open(self._quality_report_path(), "r", encoding="utf-8") as file:
-                issues = json.load(file).get("issues", [])
-            self._quality_issues = issues if isinstance(issues, list) else []
-        except (OSError, ValueError, AttributeError):
-            self._quality_issues = []
+        path = self._quality_report_path() if self._project_path else ""
+        target_lang = self.settings_backend.targetLang
+        self._loaded_quality_scope = path, target_lang
+        self._quality_issues = read_quality_issues(
+            path, project_id=get_project_id(self._project_path) if self._project_path else None,
+            target_lang=target_lang,
+        )
         self.qualityIssuesChanged.emit()
+
+    def _refresh_quality_scope(self) -> None:
+        scope = self._quality_report_path(), self.settings_backend.targetLang
+        if self._project_path and scope != self._loaded_quality_scope:
+            self._load_quality_issues()
 
     @pyqtSlot()
     def openQualityReport(self) -> None:
@@ -159,6 +188,20 @@ class AppBackend(QObject):
             return
         self._retry_review_only = True
         self.startPipeline()
+
+    @pyqtSlot("QStringList")
+    def retrySelectedQualityIssues(self, indexes: list[str]) -> None:
+        if self._is_running:
+            return
+        selected_rows = set(indexes)
+        selection = {
+            quality_issue_key(issue)
+            for row, issue in enumerate(self._quality_issues)
+            if str(row) in selected_rows
+        }
+        if selection:
+            self._review_selection = selection
+            self.retryQualityIssues()
 
     @pyqtProperty(str, notify=stageChanged)
     def stageText(self) -> str:
@@ -175,6 +218,7 @@ class AppBackend(QObject):
             self.settings_backend.projectPath = val
             self._detected_engine, self._detected_engine_code = self._detect_engine_type(val)
             self._load_quality_issues()
+            self._refresh_patch_status()
             self.projectPathChanged.emit(val)
             self.detectedEngineChanged.emit(self._detected_engine)
             self.detectedEngineCodeChanged.emit(self._detected_engine_code)
@@ -188,7 +232,108 @@ class AppBackend(QObject):
     def detectedEngineCode(self) -> str:
         return self._detected_engine_code
 
+    @pyqtProperty(bool, notify=detectedEngineCodeChanged)
+    def isMvMzProject(self) -> bool:
+        return self._detected_engine_code in ("mv", "mz")
+
+    @pyqtProperty(bool, notify=patchStatusChanged)
+    def patchInstalled(self) -> bool:
+        return self._patch_installed
+
+    @pyqtProperty(int, notify=patchStatusChanged)
+    def patchFileCount(self) -> int:
+        return self._patch_file_count
+
+    @pyqtProperty(str, notify=patchStatusChanged)
+    def patchTargetLang(self) -> str:
+        return self._patch_target_lang
+
+    @pyqtProperty(int, notify=patchStatusChanged)
+    def patchStaleCount(self) -> int:
+        return self._patch_stale_count
+
+    @pyqtProperty(bool, notify=patchStatusChanged)
+    def patchRuntimeLoaded(self) -> bool:
+        return self._patch_runtime_loaded
+
+    @pyqtProperty("QStringList", notify=patchStatusChanged)
+    def patchUnmatchedLocales(self) -> list[str]:
+        return self._patch_unmatched_locales
+
+    @pyqtSlot()
+    def refreshPatchDiagnostics(self) -> None:
+        web_root = resolve_mv_mz_web_root(self._project_path)
+        self._patch_runtime_loaded, self._patch_unmatched_locales = (
+            PatchManager(web_root).read_runtime_diagnostics() if web_root and self._patch_installed else (False, [])
+        )
+        self.patchStatusChanged.emit()
+
+    def _refresh_patch_status(self) -> None:
+        web_root = resolve_mv_mz_web_root(self._project_path)
+        if not web_root:
+            self._patch_installed = False
+            self._patch_file_count = 0
+            self._patch_target_lang = ""
+            self._patch_stale_count = 0
+            self.refreshPatchDiagnostics()
+            return
+        manager = PatchManager(web_root)
+        status = manager.get_status(verify_hashes=False)
+        self._patch_installed = status.installed
+        self._patch_file_count = status.file_count
+        self._patch_target_lang = status.target_lang
+        self._patch_stale_count = len(status.stale_files)
+        self.refreshPatchDiagnostics()
+        if status.installed and status.file_count:
+            self._verify_patch_hashes_async(manager, web_root)
+
+    def _verify_patch_hashes_async(self, manager: PatchManager, web_root: str) -> None:
+        """Re-hash patched source files off the UI thread and update the stale counter."""
+        self._patch_verify_generation += 1
+        generation = self._patch_verify_generation
+
+        def work() -> None:
+            try:
+                stale = len(manager.get_status(verify_hashes=True).stale_files)
+            except Exception as exc:
+                self.logger.debug(f"Patch hash verification failed: {exc}")
+                return
+            self._patchHashesVerified.emit(generation, web_root, stale)
+
+        threading.Thread(target=work, name="PatchVerify", daemon=True).start()
+
+    def _on_patch_hashes_verified(self, generation: int, web_root: str, stale: int) -> None:
+        if generation != self._patch_verify_generation or web_root != resolve_mv_mz_web_root(self._project_path):
+            return
+        if stale != self._patch_stale_count:
+            self._patch_stale_count = stale
+            self.patchStatusChanged.emit()
+
     # --- Slots ---
+
+    @pyqtSlot()
+    def uninstallPatch(self) -> None:
+        if self._is_running:
+            return
+        web_root = resolve_mv_mz_web_root(self._project_path)
+        if not web_root:
+            return
+        try:
+            removed = PatchManager(web_root).uninstall_patch()
+        except Exception as exc:
+            self.logger.error(f"Failed to uninstall runtime patch: {exc}")
+            self.logEmitted.emit("ERROR", f"Failed to remove runtime patch: {exc}")
+            return
+        self._refresh_patch_status()
+        if removed:
+            from src.backend.locale_manager import LocaleManager
+            title = LocaleManager.get_text("home.patch_uninstalled_title", default="Patch Removed")
+            msg = LocaleManager.get_text(
+                "home.patch_uninstalled_msg",
+                default="RPGMLocalizer runtime patch was removed and plugins.js was restored.",
+            )
+            self.logEmitted.emit("INFO", msg)
+            self.infoNotice.emit("info", title, msg)
 
     @pyqtSlot()
     def clearProjectPath(self) -> None:
@@ -354,16 +499,21 @@ class AppBackend(QObject):
     def startPipeline(self) -> None:
         if self._is_running:
             return
+        retry_review_only = self._retry_review_only
+        review_selection = self._review_selection
+        self._retry_review_only = False
+        self._review_selection = None
         if not self._project_path or not os.path.exists(self._project_path):
             self.infoNotice.emit("warning", "Invalid Path", "Please select a valid RPG Maker project directory.")
             return
 
         settings = self.settings_backend.get_dict()
         settings["project_path"] = self._project_path
-        settings["retry_review_only"] = self._retry_review_only
-        self._retry_review_only = False
+        settings["retry_review_only"] = retry_review_only
+        settings["review_selection"] = review_selection
 
         self._is_running = True
+        self._set_stopping(False)
         self._progress_current = 0
         self._progress_total = 0
         self._progress_text = "Preparing translation..."
@@ -391,9 +541,16 @@ class AppBackend(QObject):
 
     @pyqtSlot()
     def stopPipeline(self) -> None:
-        if self._pipeline:
-            self._pipeline.stop()
-            self.logEmitted.emit("WARNING", "Stop requested by user...")
+        if not self._pipeline or not self._is_running or self._is_stopping:
+            return
+        self._set_stopping(True)
+        self._pipeline.stop()
+        self.logEmitted.emit("WARNING", "Stop requested by user...")
+
+    def _set_stopping(self, value: bool) -> None:
+        if self._is_stopping != value:
+            self._is_stopping = value
+            self.isStoppingChanged.emit()
 
     # --- Signal Handlers ---
 
@@ -403,11 +560,19 @@ class AppBackend(QObject):
             self._stage_text = stage_val.value.capitalize()
         else:
             self._stage_text = str(stage_val).capitalize()
-        if self._stage_text.lower() == "translating" and self._progress_started_at is None:
+        stage = self._stage_text.lower()
+        if stage == "translating" and self._progress_started_at is None:
             self._progress_started_at = time.monotonic()
-        if _message and self._stage_text.lower() in ("validating", "parsing"):
+
+        # Every phase starts from a clean bar so it never inherits the previous
+        # phase's value (e.g. translation's 100% lingering while files are saved).
+        # progressTotal == 0 renders as the indeterminate traveling light.
+        done = 1 if stage == "completed" else 0
+        self._progress_current = done
+        self._progress_total = done
+        if _message:
             self._progress_text = _message
-            self.progressChanged.emit()
+        self.progressChanged.emit()
         self.stageChanged.emit(self._stage_text)
 
     def _on_progress_updated(self, current: int, total: int, text: str) -> None:
@@ -477,8 +642,10 @@ class AppBackend(QObject):
 
     def _on_pipeline_finished(self, success: bool, summary: str) -> None:
         self._is_running = False
+        self._set_stopping(False)
         self.isRunningChanged.emit()
         self._load_quality_issues()
+        self._refresh_patch_status()
 
         title = "Translation Completed" if success else "Translation Failed"
         message = summary or ("Project successfully translated." if success else "An error occurred during translation.")

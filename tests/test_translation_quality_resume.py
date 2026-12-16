@@ -8,7 +8,7 @@ from pathlib import Path
 
 from src.core.cache import reset_cache
 from src.core.translation_pipeline import TranslationPipeline
-from src.core.translation_quality import translation_issues
+from src.core.translation_quality import read_quality_issues, translation_issues
 from src.core.translators.services import HyMT2Translator
 
 
@@ -40,6 +40,20 @@ class QualityAndResumeTests(unittest.TestCase):
         self.assertFalse(translation_issues("Hello \\V[1] {name}\nNext", "Merhaba \\V[1] {name}\nSonraki"))
         issues = translation_issues("Hello \\V[1] {name}\nNext", "Merhaba \\V[2] {other} Sonraki")
         self.assertEqual(len(issues), 3)
+
+    def test_review_candidates_are_scoped_to_target_language(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "quality_review.json"
+            issue = {
+                "file": "Map001.json", "key": "dialogue", "original": "Hello",
+                "candidate": "Merhaba", "reason": "sharing violation", "kind": "save",
+            }
+            path.write_text(json.dumps({
+                "project_id": "game-a", "target_lang": "tr", "issues": [issue],
+            }), encoding="utf-8")
+            self.assertEqual(read_quality_issues(str(path), project_id="game-a", target_lang="tr"), [issue])
+            self.assertEqual(read_quality_issues(str(path), project_id="game-b", target_lang="tr"), [])
+            self.assertEqual(read_quality_issues(str(path), project_id="game-a", target_lang="de"), [])
 
     def test_resumes_from_saved_window_after_interruption(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

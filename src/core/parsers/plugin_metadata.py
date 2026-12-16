@@ -89,6 +89,7 @@ class PluginFileMetadata:
     name: str
     params: Dict[str, PluginParameterMetadata] = field(default_factory=dict)
     structs: Dict[str, Dict[str, PluginParameterMetadata]] = field(default_factory=dict)
+    commands: Dict[str, Dict[str, PluginParameterMetadata]] = field(default_factory=dict)
 
     def get_param(self, param_name: str) -> PluginParameterMetadata | None:
         """Return top-level parameter metadata by exact key."""
@@ -99,6 +100,19 @@ class PluginFileMetadata:
         if not struct_name:
             return None
         return self.structs.get(struct_name.lower())
+
+    def get_command_args(self, command_name: str | None) -> Dict[str, PluginParameterMetadata] | None:
+        """Return argument metadata dict for an MZ plugin @command."""
+        if not command_name:
+            return None
+        exact = self.commands.get(command_name)
+        if exact is not None:
+            return exact
+        target = command_name.lower()
+        for name, args in self.commands.items():
+            if name.lower() == target:
+                return args
+        return None
 
 
 class PluginMetadataStore:
@@ -210,6 +224,7 @@ class PluginMetadataStore:
 
         current: PluginParameterMetadata | None = None
         active_field: str | None = None
+        active_command: str | None = None
 
         for raw_line in block_lines:
             line = raw_line.strip()
@@ -223,7 +238,22 @@ class PluginMetadataStore:
                 value = remainder.strip()
                 lower_tag = tag.lower()
 
+                if lower_tag == "command" and block_kind == "plugin":
+                    active_command = value
+                    if value:
+                        metadata.commands.setdefault(value, {})
+                    current = None
+                    active_field = None
+                    continue
+
+                if lower_tag == "arg" and block_kind == "plugin" and active_command:
+                    cmd_container = metadata.commands.setdefault(active_command, {})
+                    current = cmd_container.setdefault(value, PluginParameterMetadata(name=value))
+                    active_field = None
+                    continue
+
                 if lower_tag == "param":
+                    active_command = None
                     current = container.setdefault(value, PluginParameterMetadata(name=value))
                     active_field = None
                     continue
@@ -251,10 +281,11 @@ class PluginMetadataStore:
                     current.dir_path = value or current.dir_path
                     active_field = None
                 elif lower_tag == "require":
-                    current.require = value in {"1", "true", "True"}
+                    current.require = current.require or (value in {"1", "true", "True"})
                     active_field = None
                 elif lower_tag == "option" and value:
-                    current.options.append(value)
+                    if value not in current.options:
+                        current.options.append(value)
                     active_field = None
                 else:
                     active_field = None

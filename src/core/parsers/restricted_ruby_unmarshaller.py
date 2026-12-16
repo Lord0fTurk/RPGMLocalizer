@@ -101,6 +101,63 @@ def validate_ruby_class_name(class_name: str) -> bool:
     return False
 
 
+_DANGEROUS_ROOTS: tuple[str, ...] = (
+    "Kernel",
+    "Process",
+    "File",
+    "IO",
+    "Dir",
+    "Open3",
+    "System",
+    "Eval",
+    "Gem",
+)
+
+
+def is_dangerous_ruby_class(class_name: str) -> bool:
+    """Return True when class_name matches an explicit Ruby RCE gadget root."""
+    if not isinstance(class_name, str) or not class_name.strip():
+        return False
+    clean_name = class_name.strip()
+    return any(clean_name == root or clean_name.startswith(f"{root}::") for root in _DANGEROUS_ROOTS)
+
+
+def assert_no_dangerous_ruby_classes(root: Any) -> None:
+    """Recursively verify that a deserialized Marshal graph contains no RCE gadget classes."""
+    visited: set[int] = set()
+    stack: list[Any] = [root]
+
+    while stack:
+        current = stack.pop()
+        if current is None or isinstance(current, (str, bytes, int, float, bool)):
+            continue
+
+        obj_id = id(current)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+
+        class_name = getattr(current, "ruby_class_name", None)
+        if isinstance(class_name, str) and is_dangerous_ruby_class(class_name):
+            logger.error("RCE Blocked: Attempted deserialization of dangerous Ruby class: %s", class_name)
+            raise RubyDeserializationSecurityError(
+                f"Blocked unauthorized Ruby Marshal class deserialization: {class_name}"
+            )
+
+        if isinstance(current, (list, tuple, set)):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            stack.extend(current.keys())
+            stack.extend(current.values())
+        else:
+            attrs = getattr(current, "attributes", None)
+            if isinstance(attrs, dict):
+                stack.extend(attrs.keys())
+                stack.extend(attrs.values())
+            elif hasattr(current, "__dict__"):
+                stack.extend(current.__dict__.values())
+
+
 def assert_safe_ruby_class(class_name: str) -> None:
     """Raise RubyDeserializationSecurityError if class_name is not allowed."""
     if not validate_ruby_class_name(class_name):

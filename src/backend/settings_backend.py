@@ -6,6 +6,11 @@ from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkReques
 
 from src.utils.settings_store import SettingsStore
 
+THEME_MODES: tuple[str, ...] = ("obsidian", "daylight")
+ACCENT_PRESETS: tuple[str, ...] = ("cyan_teal", "emerald", "indigo", "amber")
+DEFAULT_THEME_MODE = "obsidian"
+DEFAULT_ACCENT_PRESET = "cyan_teal"
+
 
 class SettingsBackend(QObject):
     """QObject backend bridge for managing application settings in QML."""
@@ -25,6 +30,7 @@ class SettingsBackend(QObject):
             "translate_comments": False,
             "translate_plugins_js": False,
             "plugin_js_ui_extraction": True,
+            "mv_mz_patch_mode": True,
             "visustella_wordwrap": False,
             "auto_wordwrap": True,
             "wordwrap_limit_standard": 50,
@@ -54,6 +60,10 @@ class SettingsBackend(QObject):
             "deepseek_api_key": "",
             "deepseek_model": "deepseek-chat",
             "deepseek_base_url": "https://api.deepseek.com/v1",
+            "openrouter_api_key": "",
+            "openrouter_model": "",
+            "nvidia_api_key": "",
+            "nvidia_model": "",
             "gemini_api_key": "",
             "gemini_model": "gemini-2.5-flash",
             "gemini_safety_settings": "BLOCK_NONE",
@@ -68,6 +78,8 @@ class SettingsBackend(QObject):
             "libretranslate_api_key": "",
             "project_path": "",
             "ui_language": "",
+            "theme_mode": DEFAULT_THEME_MODE,
+            "accent_preset": DEFAULT_ACCENT_PRESET,
         }
         self._hy_mt2_models: list[str] = []
         self._hy_mt2_model_status = ""
@@ -146,6 +158,28 @@ class SettingsBackend(QObject):
     def uiLanguage(self, val: str) -> None:
         self._set("ui_language", val)
 
+    @pyqtProperty(str, notify=settingsChanged)
+    def themeMode(self) -> str:
+        """Active theme id: 'obsidian' (dark) or 'daylight' (light). Unknown values fall back to dark."""
+        mode = str(self._get("theme_mode", DEFAULT_THEME_MODE))
+        return mode if mode in THEME_MODES else DEFAULT_THEME_MODE
+
+    @themeMode.setter
+    def themeMode(self, val: str) -> None:
+        if val in THEME_MODES:
+            self._set("theme_mode", val)
+
+    @pyqtProperty(str, notify=settingsChanged)
+    def accentPreset(self) -> str:
+        """Active accent preset id; unknown values fall back to the default."""
+        preset = str(self._get("accent_preset", DEFAULT_ACCENT_PRESET))
+        return preset if preset in ACCENT_PRESETS else DEFAULT_ACCENT_PRESET
+
+    @accentPreset.setter
+    def accentPreset(self, val: str) -> None:
+        if val in ACCENT_PRESETS:
+            self._set("accent_preset", val)
+
     @pyqtProperty(bool, notify=settingsChanged)
     def translateNotes(self) -> bool:
         return bool(self._get("translate_notes", False))
@@ -177,6 +211,14 @@ class SettingsBackend(QObject):
     @pluginJsUiExtraction.setter
     def pluginJsUiExtraction(self, val: bool) -> None:
         self._set("plugin_js_ui_extraction", val)
+
+    @pyqtProperty(bool, notify=settingsChanged)
+    def mvMzPatchMode(self) -> bool:
+        return bool(self._get("mv_mz_patch_mode", True))
+
+    @mvMzPatchMode.setter
+    def mvMzPatchMode(self, val: bool) -> None:
+        self._set("mv_mz_patch_mode", val)
 
     @pyqtProperty(bool, notify=settingsChanged)
     def visuStellaWordwrap(self) -> bool:
@@ -532,6 +574,38 @@ class SettingsBackend(QObject):
     @libretranslateApiKey.setter
     def libretranslateApiKey(self, val: str) -> None:
         self._set("libretranslate_api_key", val)
+
+    @pyqtProperty(str, notify=settingsChanged)
+    def openrouterApiKey(self) -> str:
+        return str(self._get("openrouter_api_key", ""))
+
+    @openrouterApiKey.setter
+    def openrouterApiKey(self, val: str) -> None:
+        self._set("openrouter_api_key", val)
+
+    @pyqtProperty(str, notify=settingsChanged)
+    def openrouterModel(self) -> str:
+        return str(self._get("openrouter_model", ""))
+
+    @openrouterModel.setter
+    def openrouterModel(self, val: str) -> None:
+        self._set("openrouter_model", val)
+
+    @pyqtProperty(str, notify=settingsChanged)
+    def nvidiaApiKey(self) -> str:
+        return str(self._get("nvidia_api_key", ""))
+
+    @nvidiaApiKey.setter
+    def nvidiaApiKey(self, val: str) -> None:
+        self._set("nvidia_api_key", val)
+
+    @pyqtProperty(str, notify=settingsChanged)
+    def nvidiaModel(self) -> str:
+        return str(self._get("nvidia_model", ""))
+
+    @nvidiaModel.setter
+    def nvidiaModel(self, val: str) -> None:
+        self._set("nvidia_model", val)
 
     @pyqtProperty(str, notify=settingsChanged)
     def deepseekApiKey(self) -> str:

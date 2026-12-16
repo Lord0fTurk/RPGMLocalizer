@@ -23,6 +23,11 @@ from src.core.parsers.asset_text import (
     fuzzy_asset_normalize,
 )
 from .extraction_surface_registry import ExtractionSurfaceRegistry
+from .js_ast_extractor import _TREE_SITTER_LOCK
+from .restricted_ruby_unmarshaller import (
+    RubyDeserializationSecurityError,
+    assert_no_dangerous_ruby_classes,
+)
 
 try:
     from tree_sitter import Language, Parser
@@ -68,50 +73,74 @@ def _safe_decode_ruby_string(val: Any) -> RubyStringInfo:
         if not raw_bytes:
             return RubyStringInfo(text="", encoding='utf-8', is_bytes=True, original_bytes=raw_bytes)
 
-        # Detect with priority fallbacks for common RPG Maker regions
+        if raw_bytes.isascii():
+            return RubyStringInfo(
+                text=raw_bytes.decode('ascii'),
+                encoding='utf-8',
+                is_bytes=True,
+                original_bytes=raw_bytes,
+                confidence=1.0,
+            )
+
+        # Strict UTF-8 validation first: short UTF-8 CJK/accented strings often score
+        # coherence=0.0 in charset_normalizer and get misdecoded by single-byte fallbacks.
+        try:
+            decoded_utf8 = raw_bytes.decode('utf-8')
+            return RubyStringInfo(
+                text=decoded_utf8,
+                encoding='utf-8',
+                is_bytes=True,
+                original_bytes=raw_bytes,
+                confidence=0.95,
+            )
+        except UnicodeDecodeError:
+            pass
+
         results = charset_normalizer.from_bytes(raw_bytes)
         res = results.best()
-        
+
         detected_encoding = 'utf-8'
         confidence = 0.0
-        
-        if res:
+
+        if res and res.coherence >= 0.7:
             detected_encoding = res.encoding
             confidence = res.coherence
-        
-        # If confidence is low, try common RM encodings in sequence
-        if confidence < 0.7:
-            # Shift-JIS is the most common legacy encoding for RM XP/VX/Ace
-            for enc in ['shift_jis', 'cp1252', 'euc_jp', 'gbk', 'cp949', 'euc_kr']:
+        else:
+            # Legacy RPG Maker fallbacks (multi-byte CJK encodings before single-byte cp1252)
+            for enc in ['cp932', 'shift_jis', 'euc_jp', 'gbk', 'cp949', 'euc_kr', 'cp1252']:
                 try:
                     decoded = raw_bytes.decode(enc)
                     return RubyStringInfo(
-                        text=decoded, 
-                        encoding=enc, 
-                        is_bytes=True, 
+                        text=decoded,
+                        encoding=enc,
+                        is_bytes=True,
                         original_bytes=raw_bytes,
-                        confidence=0.8 # Higher confidence for successful manual match
+                        confidence=0.8,
                     )
                 except (UnicodeDecodeError, LookupError):
                     continue
 
+        if res and confidence < 0.7:
+            detected_encoding = res.encoding
+            confidence = max(res.coherence, 0.5)
+
         try:
             decoded = raw_bytes.decode(detected_encoding)
             return RubyStringInfo(
-                text=decoded, 
-                encoding=detected_encoding, 
-                is_bytes=True, 
+                text=decoded,
+                encoding=detected_encoding,
+                is_bytes=True,
                 original_bytes=raw_bytes,
-                confidence=confidence
+                confidence=confidence,
             )
         except (UnicodeDecodeError, LookupError):
             # Absolute fallback
             return RubyStringInfo(
-                text=raw_bytes.decode('utf-8', errors='replace'), 
-                encoding='utf-8', 
-                is_bytes=True, 
+                text=raw_bytes.decode('utf-8', errors='replace'),
+                encoding='utf-8',
+                is_bytes=True,
                 original_bytes=raw_bytes,
-                confidence=0.0
+                confidence=0.0,
             )
 
     if hasattr(val, 'ruby_class_name'):
@@ -212,6 +241,7 @@ class RubyParser(BaseParser):
         self._ruby_parser = Parser(self._ruby_language) if self._ruby_language is not None and Parser is not None else None
         self._last_loaded_data: Any = None
         self._last_raw_bytes: bytes | None = None
+        self._last_raw_bytes_path: str | None = None
         self._current_file_basename: str = ""
         self._current_file_ext: str = ""  # e.g. ".rxdata", ".rvdata", ".rvdata2"
         self._current_context_map: dict[str, str] = {}
@@ -227,6 +257,8 @@ class RubyParser(BaseParser):
         try:
             data = self._load_ruby_marshal(file_path)
             self._last_loaded_data = data
+        except RubyDeserializationSecurityError:
+            raise
         except Exception as e:
             logger.error(f"Failed to load {file_path}: {e}")
             return []
@@ -297,23 +329,30 @@ class RubyParser(BaseParser):
         return isinstance(code_part, bytes) or getattr(code_part, "ruby_class_name", None) == "str"
 
     def _load_ruby_marshal(self, file_path: str) -> Any:
-        """Load RubyMarshal data with a safe fallback for Scripts.rvdata2."""
+        """Load RubyMarshal data with RCE class guards and Scripts fallback."""
         with open(file_path, 'rb') as f:
             raw = f.read()
         self._last_raw_bytes = raw
+        self._last_raw_bytes_path = os.path.normcase(os.path.abspath(file_path))
         with open(file_path, 'rb') as f:
             try:
-                return rubymarshal.reader.load(f)
+                data = rubymarshal.reader.load(f)
             except UnicodeDecodeError as error:
-                if os.path.basename(file_path).lower() != "scripts.rvdata2":
+                if os.path.basename(file_path).lower() not in (
+                    "scripts.rvdata2",
+                    "scripts.rxdata",
+                    "scripts.rvdata",
+                ):
                     raise
                 normalized_path = os.path.normpath(file_path).lower()
                 with _SAFE_RUBY_LOADER_WARNED_LOCK:
                     if normalized_path not in _SAFE_RUBY_LOADER_WARNED:
                         _SAFE_RUBY_LOADER_WARNED.add(normalized_path)
-                        logger.info(f"Using safe Scripts.rvdata2 loader for {file_path}: {error}")
+                        logger.info(f"Using safe Scripts loader for {file_path}: {error}")
                 f.seek(0)
-                return self._load_ruby_marshal_safe(f)
+                data = self._load_ruby_marshal_safe(f)
+        assert_no_dangerous_ruby_classes(data)
+        return data
 
     def _load_ruby_marshal_safe(self, fd) -> Any:
         """Load RubyMarshal data using a patched string decode fallback."""
@@ -485,8 +524,14 @@ class RubyParser(BaseParser):
                     inner_cmd = commands[idx]
                     inner_code = self._get_ruby_attr(inner_cmd, 'code')
                     inner_params = self._get_ruby_attr(inner_cmd, 'parameters')
-                    
-                    if inner_code != current_code:
+
+                    if len(block_lines) == 0:
+                        if inner_code != current_code:
+                            break
+                    elif is_xp and current_code == 101:
+                        if inner_code != 401:
+                            break
+                    elif inner_code != current_code:
                         break
                     
                     line_text = self._to_string(inner_params[0]) if inner_params else ""
@@ -697,12 +742,7 @@ class RubyParser(BaseParser):
                     if text is not None and self._is_extractable_runtime_text(text, is_dialogue=True):
                         self._append_extracted(f"{path}.@parameters.0.{i}", text, "choice")
         
-        # When [Choice] (402): params[1] is the choice branch label text
-        elif code == 402:
-            if len(params) > 1:
-                text = self._to_string(params[1])
-                if text is not None and self._is_extractable_runtime_text(text, is_dialogue=True):
-                    self._append_extracted(f"{path}.@parameters.1", text, "choice")
+        # When [Choice] (402) is intentionally not extracted; apply_translation syncs it from code 102.
         
         # Comment (108/408)
         elif code in [108, 408] and self.translate_comments:
@@ -964,7 +1004,14 @@ class RubyParser(BaseParser):
             return data_copy
 
         # --- Binary patching path (non-script files) ---
-        raw_bytes = getattr(self, '_last_raw_bytes', None)
+        expanded_translations = self._expand_ruby_choice_branch_translations(data, translations)
+
+        norm_path = os.path.normcase(os.path.abspath(file_path))
+        raw_bytes = (
+            self._last_raw_bytes
+            if getattr(self, '_last_raw_bytes_path', None) == norm_path
+            else None
+        )
         if raw_bytes is None:
             try:
                 with open(file_path, 'rb') as f:
@@ -972,14 +1019,13 @@ class RubyParser(BaseParser):
             except OSError:
                 raw_bytes = None
 
-        binary_patched = False
         if raw_bytes is not None and len(raw_bytes) >= 2 and raw_bytes[:2] == b'\x04\x08':
             try:
                 from src.core.parsers.marshal_binary_patcher import patch_marshal_file
-                patched = patch_marshal_file(raw_bytes, translations)
+                patched = patch_marshal_file(raw_bytes, expanded_translations)
                 if patched is not None:
                     return patched
-                # None means no patches matched — fall through to legacy
+                # None means no patches matched or safe encoding upgrade required fallback
             except Exception as e:
                 logger.warning("Binary patcher failed for %s: %s, using legacy path",
                               os.path.basename(file_path), e)
@@ -992,7 +1038,7 @@ class RubyParser(BaseParser):
         applied_count = 0
         failed_paths = []
             
-        for path, text in translations.items():
+        for path, text in expanded_translations.items():
             if not text:
                 continue
             keys = path.split('.')
@@ -1016,6 +1062,90 @@ class RubyParser(BaseParser):
             logger.error("Asset invariant violation while applying %s: %s", os.path.basename(file_path), joined)
             return None
         return data
+
+    def _expand_ruby_choice_branch_translations(
+        self,
+        data: Any,
+        translations: dict[str, str],
+    ) -> dict[str, str]:
+        """Propagate translated code 102 choices onto corresponding code 402 branches."""
+        if not translations:
+            return translations
+
+        expanded = dict(translations)
+        has_choice_paths = any(".@parameters.0." in key for key in expanded)
+        if not has_choice_paths:
+            return expanded
+
+        visited: set[int] = set()
+
+        def walk(obj: Any, path: str, depth: int) -> None:
+            if depth > self.MAX_RECURSION_DEPTH or obj is None or isinstance(obj, (str, bytes, int, float, bool, Symbol)):
+                return
+            obj_id = id(obj)
+            if obj_id in visited:
+                return
+            visited.add(obj_id)
+
+            if isinstance(obj, list):
+                if self._is_command_list(obj):
+                    self._sync_ruby_choices_in_list(obj, path, expanded)
+                    return
+                for idx, item in enumerate(obj):
+                    walk(item, f"{path}.{idx}" if path else str(idx), depth + 1)
+                return
+
+            if isinstance(obj, dict):
+                for key, val in obj.items():
+                    key_name = self._to_string(key) or str(key)
+                    walk(val, f"{path}.{key_name}" if path else key_name, depth + 1)
+                return
+
+            if hasattr(obj, "attributes"):
+                for key, val in obj.attributes.items():
+                    key_name = self._to_string(key) or str(key)
+                    display_key = key_name.lstrip("@")
+                    next_path = f"{path}.@{display_key}" if path else f"@{display_key}"
+                    walk(val, next_path, depth + 1)
+
+        walk(data, "", 0)
+        return expanded
+
+    def _sync_ruby_choices_in_list(
+        self,
+        commands: list[Any],
+        list_path: str,
+        expanded: dict[str, str],
+    ) -> None:
+        """Populate code 402 branch header translations from code 102 choices (handles nesting)."""
+        for i, cmd in enumerate(commands):
+            code = self._get_ruby_attr(cmd, "code")
+            if code != 102:
+                continue
+            params = self._get_ruby_attr(cmd, "parameters")
+            if not isinstance(params, list) or not params or not isinstance(params[0], list):
+                continue
+
+            indent = self._get_ruby_attr(cmd, "indent")
+            cmd_prefix = f"{list_path}.{i}" if list_path else str(i)
+
+            j = i + 1
+            while j < len(commands):
+                nxt = commands[j]
+                n_code = self._get_ruby_attr(nxt, "code")
+                n_indent = self._get_ruby_attr(nxt, "indent")
+                if n_indent == indent and n_code == 404:
+                    break
+                if n_indent == indent and n_code == 402:
+                    n_params = self._get_ruby_attr(nxt, "parameters")
+                    if isinstance(n_params, list) and len(n_params) > 1 and isinstance(n_params[0], int):
+                        choice_idx = n_params[0]
+                        choice_key = f"{cmd_prefix}.@parameters.0.{choice_idx}"
+                        translated_choice = expanded.get(choice_key)
+                        if translated_choice and translated_choice.strip():
+                            branch_prefix = f"{list_path}.{j}" if list_path else str(j)
+                            expanded.setdefault(f"{branch_prefix}.@parameters.1", translated_choice)
+                j += 1
 
     def _is_script_container(self, data: Any) -> bool:
         """Return True when the RubyMarshal payload looks like a Scripts-style array."""
@@ -1065,7 +1195,11 @@ class RubyParser(BaseParser):
                     new_code_list[start:end] = list(rep_text)
                 new_code_text = "".join(new_code_list)
                 output_encoding = detected_encoding or 'utf-8'
-                new_bytes = zlib.compress(new_code_text.encode(output_encoding, errors='replace'))
+                try:
+                    encoded_code = new_code_text.encode(output_encoding)
+                except (UnicodeEncodeError, LookupError):
+                    encoded_code = new_code_text.encode('utf-8')
+                new_bytes = zlib.compress(encoded_code)
                 scripts[idx][2] = new_bytes
             except Exception as e:
                 logger.error(f"Failed to apply translations to script {idx}: {e}")
@@ -1181,23 +1315,26 @@ class RubyParser(BaseParser):
             # However, for 0.6.5, we'll try to fit them or warn.
             # Stage 4 Hardening: If lines are missing but text is long, force split it
             expected_count = end_idx - start_idx + 1
+            if not any(line.strip() for line in lines):
+                return
             if len(lines) < expected_count and len(value) > 40:
-                # Dynamically split by length to fill the message slots
                 avg_len = max(20, len(value) // expected_count)
                 lines = textwrap.wrap(value, avg_len, break_long_words=False) or [value]
-                # If still not enough, pad with empty to clear original text
-                while len(lines) < expected_count: lines.append("")
+            if len(lines) > expected_count:
+                tail = " ".join(part.strip() for part in lines[expected_count - 1:] if part.strip())
+                lines = list(lines[:expected_count - 1]) + [tail]
+            while len(lines) < expected_count:
+                lines.append("")
             for i in range(start_idx, end_idx + 1):
                 if i >= len(ref): break
                 cmd = ref[i]
                 params = self._get_ruby_attr(cmd, 'parameters')
                 if params and len(params) > 0:
-                    line_to_set = lines[i - start_idx] if (i - start_idx) < len(lines) else None
-                    
-                    # Preserve encoding and AVOID EMPTY STRINGS on mismatch
+                    line_to_set = lines[i - start_idx] if (i - start_idx) < len(lines) else ""
                     original_val = params[0]
-                    if line_to_set is None or not line_to_set.strip():
-                        # Fail-safe: Keep original if translation is missing or mangled
+                    if not line_to_set.strip():
+                        # Clear trailing lines when translated text fits in fewer lines.
+                        params[0] = b"" if isinstance(original_val, bytes) else ""
                         continue
 
                     info = _safe_decode_ruby_string(original_val)
@@ -1262,24 +1399,38 @@ class RubyParser(BaseParser):
         if parser is None:
             return []
         source_bytes = code.encode("utf-8")
-        tree = parser.parse(source_bytes)
+        byte_to_char: list[int] = []
+        for char_idx, ch in enumerate(code):
+            byte_to_char.extend([char_idx] * len(ch.encode("utf-8")))
+        byte_to_char.append(len(code))
+
         tokens: list[tuple[int, int, str, str]] = []
-        for node in self._iter_ruby_string_nodes(tree.root_node):
-            raw_text = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
-            if not raw_text or self._ruby_string_has_interpolation(node):
-                continue
-            quote = raw_text[0] if raw_text[0] in ('"', "'", '%') else '"'
-            text = self._decode_ruby_literal_text(raw_text, quote)
-            tokens.append((node.start_byte, node.end_byte, text, quote))
+        with _TREE_SITTER_LOCK:
+            tree = parser.parse(source_bytes)
+            for node in self._iter_ruby_string_nodes(tree.root_node):
+                if self._ruby_string_has_interpolation(node):
+                    continue
+                raw_text = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
+                if not raw_text:
+                    continue
+                quote = raw_text[0] if raw_text[0] in ('"', "'", '%') else '"'
+                text = self._decode_ruby_literal_text(raw_text, quote)
+                char_start = byte_to_char[node.start_byte] if node.start_byte < len(byte_to_char) else len(code)
+                char_end = byte_to_char[node.end_byte] if node.end_byte < len(byte_to_char) else len(code)
+                tokens.append((char_start, char_end, text, quote))
         return tokens
 
     def _iter_ruby_string_nodes(self, node):
-        stack = [node]
-        while stack:
-            current = stack.pop()
-            if current.type in {"string", "string_content", "interpolated_string", "interpolated_symbol"}:
+        cursor = node.walk()
+        while True:
+            current = cursor.node
+            if current.type in {"string", "interpolated_string"}:
                 yield current
-            stack.extend(reversed(current.children))
+            if cursor.goto_first_child():
+                continue
+            while not cursor.goto_next_sibling():
+                if not cursor.goto_parent():
+                    return
 
     def _ruby_string_has_interpolation(self, node) -> bool:
         for child in getattr(node, "named_children", []):
@@ -1337,17 +1488,16 @@ class RubyParser(BaseParser):
         # If it's explicitly marked as dialogue (Show Text, Choice), we bypass most safety filters
         # because these are guaranteed to be player-visible.
         if is_dialogue:
-            # Only skip if it's very short and looks like a system marker or asset path
             # Only skip if it's exceptionally short (1 char) and ASCII
             if len(text) < 2 and text.isascii():
                 return False
             # Still check for basic control code only strings
             if self.contains_only_control_codes(text):
                 return False
-            # Some games route portrait/face/asset identifiers through Show Text commands.
-            # Keep normal prose, but skip single-token asset ids before they reach save-time invariants.
+            # Reject explicit asset paths/extensions on deterministic surfaces,
+            # but never drop words merely because an image/audio stem shares the name.
             stripped = text.strip()
-            if stripped and self._matches_known_asset_identifier(stripped):
+            if stripped and self._contains_asset_reference(stripped):
                 if "\n" not in stripped and not self._is_likely_dialogue(stripped):
                     return False
             return True
@@ -1401,25 +1551,6 @@ class RubyParser(BaseParser):
                         for i in range(1, len(parts)):
                             suffix = "/".join(parts[i:])
                             identifiers.add(suffix); identifiers.add(fuzzy_asset_normalize(suffix))
-        data_root = os.path.join(asset_root, "data")
-        if os.path.isdir(data_root):
-            for data_file in os.listdir(data_root):
-                if data_file.lower().endswith(('.rvdata2', '.rxdata', '.rvdata')):
-                    try:
-                        with open(os.path.join(data_root, data_file), 'rb') as f:
-                            content = f.read()
-                            for m in re.findall(b'[a-zA-Z0-9_/\\\\]{3,40}', content):
-                                try:
-                                    s = m.decode('ascii').lower()
-                                    if '/' in s or '\\' in s or len(s) < 15: identifiers.add(s); identifiers.add(fuzzy_asset_normalize(s))
-                                except UnicodeDecodeError: continue
-                            for m in re.findall(b'[a-zA-Z0-9_/\\\\]+\\.(?:png|jpg|jpeg|gif|bmp|ogg|wav|mp3|m4a|webm|mp4)', content, re.IGNORECASE):
-                                try:
-                                    s = m.decode('ascii').lower()
-                                    identifiers.add(s); identifiers.add(fuzzy_asset_normalize(s))
-                                    identifiers.add(s.split('.')[0]); identifiers.add(fuzzy_asset_normalize(s.split('.')[0]))
-                                except UnicodeDecodeError: continue
-                    except Exception: continue
         with _RUBY_ASSET_REGISTRY_LOCK: _RUBY_ASSET_REGISTRY_CACHE[normalized_root] = identifiers
         return identifiers
 
@@ -1503,10 +1634,11 @@ class RubyParser(BaseParser):
         
         # Known safe RM database clusters
         safe_fields = {
-            'name', 'nickname', 'description', 'profile', 'display_name', 
+            'name', 'nickname', 'description', 'profile', 'display_name',
             'help', 'message1', 'message2', 'message3', 'message4',
             'game_title', 'currency_unit', 'text', 'msg', 'message',
-            'parameters'
+            'parameters', 'terms', 'words', 'elements',
+            'skill_types', 'weapon_types', 'armor_types', 'equip_types',
         }
         
         # If the path contains ANY recognized text parameter, it's safe

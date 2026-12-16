@@ -80,52 +80,52 @@ CONTEXT_FIELD_SELECTORS: dict[str, str] = {
 
 DATABASE_FIELD_RULES: dict[str, tuple[FieldRule, ...]] = {
     "actors.json": (
-        FieldRule(("*", "name"), "name"),
-        FieldRule(("*", "nickname"), "name"),
+        FieldRule(("*", "name"), "name", is_dialogue=True),
+        FieldRule(("*", "nickname"), "name", is_dialogue=True),
         FieldRule(("*", "profile"), "dialogue_block", is_dialogue=True),
     ),
     "classes.json": (
-        FieldRule(("*", "name"), "name"),
+        FieldRule(("*", "name"), "name", is_dialogue=True),
         FieldRule(("*", "description"), "dialogue_block", is_dialogue=True),
     ),
     "skills.json": (
-        FieldRule(("*", "name"), "name"),
+        FieldRule(("*", "name"), "name", is_dialogue=True),
         FieldRule(("*", "description"), "dialogue_block", is_dialogue=True),
         FieldRule(("*", "message1"), "dialogue_block", is_dialogue=True),
         FieldRule(("*", "message2"), "dialogue_block", is_dialogue=True),
     ),
     "items.json": (
-        FieldRule(("*", "name"), "name"),
+        FieldRule(("*", "name"), "name", is_dialogue=True),
         FieldRule(("*", "description"), "dialogue_block", is_dialogue=True),
         FieldRule(("*", "message1"), "dialogue_block", is_dialogue=True),
         FieldRule(("*", "message2"), "dialogue_block", is_dialogue=True),
     ),
     "weapons.json": (
-        FieldRule(("*", "name"), "name"),
+        FieldRule(("*", "name"), "name", is_dialogue=True),
         FieldRule(("*", "description"), "dialogue_block", is_dialogue=True),
     ),
     "armors.json": (
-        FieldRule(("*", "name"), "name"),
+        FieldRule(("*", "name"), "name", is_dialogue=True),
         FieldRule(("*", "description"), "dialogue_block", is_dialogue=True),
     ),
     "enemies.json": (
-        FieldRule(("*", "name"), "name"),
+        FieldRule(("*", "name"), "name", is_dialogue=True),
         FieldRule(("*", "description"), "dialogue_block", is_dialogue=True),
     ),
     "mapinfos.json": (
         # Map display names shown in menus, save screens, etc.
-        FieldRule(("*", "name"), "name"),
+        FieldRule(("*", "name"), "name", is_dialogue=True),
     ),
     "states.json": (
-        FieldRule(("*", "name"), "name"),
+        FieldRule(("*", "name"), "name", is_dialogue=True),
         FieldRule(("*", "message1"), "dialogue_block", is_dialogue=True),
         FieldRule(("*", "message2"), "dialogue_block", is_dialogue=True),
         FieldRule(("*", "message3"), "dialogue_block", is_dialogue=True),
         FieldRule(("*", "message4"), "dialogue_block", is_dialogue=True),
     ),
     "system.json": (
-        FieldRule(("gameTitle",), "name"),
-        FieldRule(("currencyUnit",), "name"),
+        FieldRule(("gameTitle",), "name", is_dialogue=True),
+        FieldRule(("currencyUnit",), "name", is_dialogue=True),
         FieldRule(("terms", "basic", "*"), "system", is_dialogue=True),
         FieldRule(("terms", "commands", "*"), "system", is_dialogue=True),
         FieldRule(("terms", "params", "*"), "system", is_dialogue=True),
@@ -140,16 +140,11 @@ DATABASE_FIELD_RULES: dict[str, tuple[FieldRule, ...]] = {
         FieldRule(("stypeNames", "*"), "system", is_dialogue=True),
         FieldRule(("wtypeNames", "*"), "system", is_dialogue=True),
         FieldRule(("atypeNames", "*"), "system", is_dialogue=True),
-        # Switch/variable names: appear in debug scene, event commands,
-        # and plugin UIs.  Empty / technical entries are filtered by
-        # is_safe_to_translate automatically.
-        FieldRule(("switches", "*"), "system"),
-        FieldRule(("variables", "*"), "system"),
     ),
 }
 
 MAP_FIELD_RULES: tuple[FieldRule, ...] = (
-    FieldRule(("displayName",), "name"),
+    FieldRule(("displayName",), "name", is_dialogue=True),
 )
 
 EVENT_COMMAND_RULES: dict[int, EventCommandRule] = {
@@ -157,13 +152,13 @@ EVENT_COMMAND_RULES: dict[int, EventCommandRule] = {
     102: EventCommandRule(102, (0, "*"), "choice"),
     # 103: Input Number - params[0] is variable ID (int), not translatable text
     # 104: Select Item - params[0] is item type ID (int), not translatable text
-    105: EventCommandRule(105, (2,), "system"),
+    # 105: Scroll Text settings - params are [speed, noFast], no player-visible text
     320: EventCommandRule(320, (1,), "name"),
     324: EventCommandRule(324, (1,), "name"),
     325: EventCommandRule(325, (1,), "name"),
     401: EventCommandRule(401, (0,), "message_dialogue"),
-    402: EventCommandRule(402, (1,), "choice"),
-    405: EventCommandRule(405, (0,), "message_dialogue"),
+    # 402: When [Choice] - synced automatically from code 102
+    405: EventCommandRule(405, (0,), "scroll_text"),
 }
 
 

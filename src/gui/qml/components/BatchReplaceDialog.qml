@@ -19,14 +19,14 @@ Popup {
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
 
     background: Rectangle {
-        color: t ? t.bg3 : "#22222f"
-        border.color: t ? t.border2 : "#3d3d55"
+        color: Theme.bg3
+        border.color: Theme.border2
         border.width: 1
         radius: 14
 
         Rectangle {
             width: parent.width; height: 3; radius: 1.5
-            color: t ? t.accent : "#7c6cf8"
+            color: Theme.accent
             anchors.top: parent.top
         }
     }
@@ -42,13 +42,14 @@ Popup {
                 text: localeManager.strings.batch_replace.title
                 font.pixelSize: 16
                 font.bold: true
-                color: t ? t.textPrimary : "#ffffff"
+                color: Theme.textPrimary
             }
             Item { Layout.fillWidth: true }
             Text {
-                text: "✕"
+                text: Icons.x
+                font.family: Icons.family
                 font.pixelSize: 14
-                color: t ? t.textMuted : "#777790"
+                color: Theme.textMuted
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
@@ -60,7 +61,7 @@ Popup {
         Text {
             text: localeManager.strings.batch_replace.safety_note
             font.pixelSize: 11
-            color: t ? t.textSecondary : "#9a9ab2"
+            color: Theme.textSecondary
             wrapMode: Text.Wrap
             Layout.fillWidth: true
         }
@@ -68,16 +69,16 @@ Popup {
         // Search Field
         ColumnLayout {
             Layout.fillWidth: true; spacing: 4
-            Text { text: localeManager.strings.batch_replace.search_label; font.pixelSize: 12; color: t ? t.textSecondary : "#bbbbd0" }
+            Text { text: localeManager.strings.batch_replace.search_label; font.pixelSize: 12; color: Theme.textSecondary }
             Rectangle {
                 Layout.fillWidth: true; height: 36; radius: 8
-                color: t ? t.bg2 : "#1a1a24"
-                border.color: searchInput.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                color: Theme.bg2
+                border.color: searchInput.activeFocus ? Theme.accent : Theme.border1
                 TextInput {
                     id: searchInput
                     anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
                     verticalAlignment: TextInput.AlignVCenter
-                    color: t ? t.textPrimary : "#ffffff"
+                    color: Theme.textPrimary
                     font.pixelSize: 13
                     selectByMouse: true
                 }
@@ -87,16 +88,16 @@ Popup {
         // Replace Field
         ColumnLayout {
             Layout.fillWidth: true; spacing: 4
-            Text { text: localeManager.strings.batch_replace.replace_label; font.pixelSize: 12; color: t ? t.textSecondary : "#bbbbd0" }
+            Text { text: localeManager.strings.batch_replace.replace_label; font.pixelSize: 12; color: Theme.textSecondary }
             Rectangle {
                 Layout.fillWidth: true; height: 36; radius: 8
-                color: t ? t.bg2 : "#1a1a24"
-                border.color: replaceInput.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                color: Theme.bg2
+                border.color: replaceInput.activeFocus ? Theme.accent : Theme.border1
                 TextInput {
                     id: replaceInput
                     anchors { fill: parent; leftMargin: 10; rightMargin: 10 }
                     verticalAlignment: TextInput.AlignVCenter
-                    color: t ? t.textPrimary : "#ffffff"
+                    color: Theme.textPrimary
                     font.pixelSize: 13
                     selectByMouse: true
                 }
@@ -114,7 +115,7 @@ Popup {
                 contentItem: Text {
                     text: matchCaseCheck.text
                     font.pixelSize: 12
-                    color: t ? t.textPrimary : "#ffffff"
+                    color: Theme.textPrimary
                     leftPadding: matchCaseCheck.indicator.width + 6
                     verticalAlignment: Text.AlignVCenter
                 }
@@ -127,7 +128,7 @@ Popup {
                 contentItem: Text {
                     text: currentFileOnlyCheck.text
                     font.pixelSize: 12
-                    color: currentFileOnlyCheck.enabled ? (t ? t.textPrimary : "#ffffff") : (t ? t.textMuted : "#666677")
+                    color: currentFileOnlyCheck.enabled ? Theme.textPrimary : Theme.textMuted
                     leftPadding: currentFileOnlyCheck.indicator.width + 6
                     verticalAlignment: Text.AlignVCenter
                 }
@@ -145,13 +146,13 @@ Popup {
 
             Rectangle {
                 width: 90; height: 34; radius: 8
-                color: cancelMouse.containsMouse ? (t ? t.bgHover : "#32324a") : (t ? t.bg4 : "#2a2a3a")
-                border.color: t ? t.border2 : "#3d3d55"
+                color: cancelMouse.containsMouse ? Theme.bgHover : Theme.bg4
+                border.color: Theme.border2
                 border.width: 1
                 Text {
                     anchors.centerIn: parent
                     text: localeManager.strings.common.cancel
-                    color: t ? t.textPrimary : "#ffffff"
+                    color: Theme.textPrimary
                     font.pixelSize: 12
                 }
                 MouseArea {
@@ -165,14 +166,14 @@ Popup {
 
             Rectangle {
                 width: 130; height: 34; radius: 8
-                color: replaceMouse.containsMouse ? (t ? t.accentDark : "#5a4dd4") : (t ? t.accent : "#7c6cf8")
+                color: replaceMouse.containsMouse ? Theme.accentDark : Theme.accent
                 opacity: searchInput.text.length > 0 ? 1.0 : 0.5
                 enabled: searchInput.text.length > 0
 
                 Text {
                     anchors.centerIn: parent
                     text: localeManager.strings.batch_replace.replace_all_button
-                    color: "#ffffff"
+                    color: Theme.textOnAccent
                     font.pixelSize: 12
                     font.bold: true
                 }

@@ -26,8 +26,10 @@ from PyQt6.QtCore import (
 
 from src.core.editor.editor_store import CATEGORY_LABELS, EditorStore
 from src.core.editor.syntax_checker import extract_escape_codes
+from src.core.patcher import OverlayFileEntry, PatchManager, manifest_path as get_patch_manifest_path, resolve_mv_mz_web_root
 from src.utils.backup import BackupManager
 from src.utils.file_ops import safe_write
+from src.utils.i18n import tr
 from src.utils.path_manager import get_cache_dir, get_project_id
 from src.utils.paths import local_path_from_url
 
@@ -71,6 +73,52 @@ def _extract_entries_from_backup(
             "Backup extraction failed for %s (%s): %s", file_path, backup_path, exc
         )
         return []
+
+
+def _resolve_staged_rel_dir(file_path: str, web_root: str | None) -> str:
+    """Compute a relative directory path preserving nested locale structure when staging."""
+    if web_root:
+        try:
+            abs_file = os.path.abspath(file_path)
+            abs_root = os.path.abspath(web_root)
+            if os.path.commonpath([os.path.normcase(abs_root), os.path.normcase(abs_file)]) == os.path.normcase(abs_root):
+                rel_dir = os.path.dirname(os.path.relpath(abs_file, abs_root))
+                if rel_dir and not rel_dir.startswith("..") and rel_dir != ".":
+                    return rel_dir
+        except (ValueError, OSError):
+            pass
+    return os.path.basename(os.path.dirname(os.path.abspath(file_path))) or "data"
+
+
+def _extract_entries_from_overlay(
+    file_path: str,
+    overlay_path: str,
+    settings: dict[str, Any],
+    web_root: str | None = None,
+) -> list[tuple[str, str, str]]:
+    """Extract translated entries from an overlay file preserving parent folder semantics."""
+    import shutil
+    import tempfile
+    from src.core.parser_factory import get_parser
+
+    try:
+        rel_dir = _resolve_staged_rel_dir(file_path, web_root)
+        with tempfile.TemporaryDirectory(prefix="rpgm_editor_ov_") as tmp_dir:
+            staged_dir = os.path.join(tmp_dir, rel_dir)
+            os.makedirs(staged_dir, exist_ok=True)
+            staged = os.path.join(staged_dir, os.path.basename(file_path))
+            shutil.copy2(overlay_path, staged)
+
+            parser = get_parser(staged, settings)
+            if not parser:
+                return []
+            return list(parser.extract_text(staged))
+    except Exception as exc:
+        logging.getLogger("EditorBackend").debug(
+            "Overlay extraction failed for %s (%s): %s", file_path, overlay_path, exc
+        )
+        return []
+
 
 
 class EditorTableModel(QAbstractTableModel):
@@ -198,7 +246,7 @@ class ScanWorker(QThread):
             from src.core.translation_pipeline import TranslationPipeline
             pipeline = TranslationPipeline(self.settings)
 
-            self.progress.emit(0, 100, "Dosyalar taranıyor...")
+            self.progress.emit(0, 100, tr("backend.scan_files", "Scanning files..."))
 
             target_path = self.project_path
             if os.path.isfile(target_path):
@@ -252,26 +300,46 @@ class ScanWorker(QThread):
                 self.finished.emit(False, msg, 0)
                 return
 
+            web_root = resolve_mv_mz_web_root(target_path)
+            patch_mgr = PatchManager(web_root) if web_root else None
+            patch_installed = patch_mgr.is_installed() if patch_mgr else False
+
+            manifest_stale = False
+            if patch_installed and web_root and self.store.db_path != ":memory:":
+                mpath = get_patch_manifest_path(web_root)
+                ui_path = os.path.join(os.path.dirname(mpath), "ui_strings.json")
+                try:
+                    db_mtime = os.path.getmtime(self.store.db_path) if os.path.isfile(self.store.db_path) else 0.0
+                    manifest_mtime = os.path.getmtime(mpath) if os.path.isfile(mpath) else 0.0
+                    ui_mtime = os.path.getmtime(ui_path) if os.path.isfile(ui_path) else 0.0
+                    manifest_stale = max(manifest_mtime, ui_mtime) > db_mtime
+                except OSError:
+                    manifest_stale = True
+
             # Check if persistent cache is valid for instant load (<50ms)
-            if not self.force_rescan and self.store.is_cache_valid(files):
-                self.progress.emit(100, 100, "Önbellekten anında yüklendi.")
+            if not self.force_rescan and not manifest_stale and self.store.is_cache_valid(files, target_lang=self.settings.get("target_lang", "tr")):
+                self.progress.emit(100, 100, tr("backend.scan_cache_instant", "Loaded instantly from cache."))
                 cur = self.store.conn.cursor()
                 cur.execute("SELECT COUNT(*) FROM entries")
                 total = cur.fetchone()[0]
-                self.finished.emit(True, "Önbellekten başarıyla yüklendi.", total)
+                self.finished.emit(True, tr("backend.scan_cache_done", "Loaded from cache."), total)
                 return
 
             def on_extract_progress(curr: int, total: int, msg: str) -> None:
                 pct = 15 + int((curr / max(total, 1)) * 55)
                 self.progress.emit(pct, 100, msg)
 
-            self.progress.emit(15, 100, f"{len(files)} dosya ayrıştırılıyor...")
+            self.progress.emit(15, 100, tr("backend.scan_parsing", "Parsing {count} files...", count=len(files)))
             all_entries, parsed_files, _ = pipeline._extract_all_text(files, progress_callback=on_extract_progress)
 
             # Build extracted dict for store
             extracted_dict: dict[str, list[tuple[str, str, str]]] = {}
             for fp, (_parser, entries) in parsed_files.items():
                 extracted_dict[fp] = entries
+            # Files without translatable text still count as "scanned": otherwise the stored
+            # file list never equals the project's and the instant cache load never applies.
+            for fp in files:
+                extracted_dict.setdefault(os.path.normpath(fp), [])
 
             # Attempt to resolve vanilla (pre-translation) text from the oldest backup
             # in each file's `.rpgm_backup/` folder — the same location the pipeline uses.
@@ -285,19 +353,41 @@ class ScanWorker(QThread):
                 if orig_entries:
                     backup_dict[fp] = {p: t for p, t, _ in orig_entries}
 
-            self.progress.emit(70, 100, "Veritabanı indeksleniyor...")
+            overlay_dict: dict[str, dict[str, str]] = {}
+            if patch_installed and patch_mgr is not None:
+                ui_strings_map = patch_mgr.read_ui_strings()
+                for fp, (_parser, entries) in parsed_files.items():
+                    if fp.lower().endswith(".js") and os.path.basename(fp).lower() != "plugins.js":
+                        if ui_strings_map:
+                            js_ov = {
+                                path: ui_strings_map[orig]
+                                for path, orig, _tag in entries
+                                if orig in ui_strings_map and ui_strings_map[orig] != orig
+                            }
+                            if js_ov:
+                                overlay_dict[fp] = js_ov
+                        continue
+                    ov_path = patch_mgr.get_overlay_path(fp)
+                    if not ov_path:
+                        continue
+                    ov_entries = _extract_entries_from_overlay(fp, ov_path, pipeline.settings, web_root=web_root)
+                    if ov_entries:
+                        overlay_dict[fp] = {p: t for p, t, _ in ov_entries}
+
+            self.progress.emit(70, 100, tr("backend.scan_indexing", "Indexing database..."))
             total_loaded = self.store.load_entries(
                 extracted_dict,
                 backup_files=backup_dict,
                 cache_resolver=pipeline.cache,
                 target_lang=self.settings.get("target_lang", "tr"),
                 source_lang=self.settings.get("source_lang", "auto"),
+                overlay_translations=overlay_dict,
             )
 
-            self.progress.emit(100, 100, "Tamamlandı!")
-            self.finished.emit(True, f"{total_loaded} metin başarıyla yüklendi.", total_loaded)
+            self.progress.emit(100, 100, tr("backend.scan_complete", "Done!"))
+            self.finished.emit(True, tr("backend.scan_loaded", "{count} texts loaded.", count=total_loaded), total_loaded)
         except Exception as exc:
-            self.finished.emit(False, f"Tarama hatası: {exc}", 0)
+            self.finished.emit(False, tr("backend.scan_error", "Scan error: {error}", error=exc), 0)
 
 
 
@@ -309,7 +399,7 @@ class AutoTranslateWorker(QThread):
     """
 
     progress = pyqtSignal(int, int, str)   # (completed, total, status_msg)
-    finished = pyqtSignal(int, str)        # (translated_count, message)
+    finished = pyqtSignal(int, str, bool)  # (translated_count, message, ok)
 
     _BATCH_SIZE = 100  # entries fetched per page from DB
 
@@ -353,7 +443,7 @@ class AutoTranslateWorker(QThread):
             search_query=self.search_query,
         )
         if total_untranslated == 0:
-            self.finished.emit(0, "Çevrilecek metin bulunamadı.")
+            self.finished.emit(0, tr("backend.auto_nothing", "No texts to translate."), True)
             return
 
         translator = create_translator(self.settings)
@@ -516,16 +606,16 @@ class AutoTranslateWorker(QThread):
                 )
 
         except Exception as exc:
-            self.finished.emit(translated_count, f"Otomatik çeviri hatası: {exc}")
+            self.finished.emit(translated_count, tr("backend.auto_error", "Auto-translate error: {error}", error=exc), False)
             return
         finally:
             loop.run_until_complete(translator.close())
             loop.close()
 
         if self._cancel:
-            self.finished.emit(translated_count, f"İptal edildi. {translated_count} metin çevrildi.")
+            self.finished.emit(translated_count, tr("backend.auto_cancelled", "Cancelled. {count} texts translated.", count=translated_count), True)
         else:
-            self.finished.emit(translated_count, f"Tamamlandı! {translated_count} metin başarıyla çevrildi.")
+            self.finished.emit(translated_count, tr("backend.auto_done", "Done! {count} texts translated.", count=translated_count), True)
 
 
 class EditorBackend(QObject):
@@ -540,6 +630,8 @@ class EditorBackend(QObject):
     selectedEntryChanged = pyqtSignal()
     hasUnsavedChangesChanged = pyqtSignal()
     saveFinished = pyqtSignal(bool, str)
+    isSavingChanged = pyqtSignal()
+    _saveWorkDone = pyqtSignal(object)
     batchReplaceFinished = pyqtSignal(int, str)
     autoTranslateProgressChanged = pyqtSignal()
     autoTranslateFinished = pyqtSignal(bool, str)   # (success, message)
@@ -562,6 +654,7 @@ class EditorBackend(QObject):
         self._auto_translate_worker: AutoTranslateWorker | None = None
 
         self._is_auto_translating: bool = False
+        self._is_saving: bool = False
         self._auto_translate_progress: int = 0
         self._auto_translate_status: str = ""
 
@@ -602,6 +695,7 @@ class EditorBackend(QObject):
             self.app_backend.finished.connect(self._on_pipeline_finished)
         if hasattr(self.app_backend, "cacheAboutToBeCleared"):
             self.app_backend.cacheAboutToBeCleared.connect(self._on_cache_about_to_be_cleared)
+        self._saveWorkDone.connect(self._finish_save, Qt.ConnectionType.QueuedConnection)
         self.app_backend.editor_backend = self
 
     # --- Properties ---
@@ -759,7 +853,7 @@ class EditorBackend(QObject):
         from PyQt6.QtWidgets import QFileDialog
         current_path = getattr(self.app_backend, "projectPath", "")
         folder = QFileDialog.getExistingDirectory(
-            None, "RPG Maker Oyun Klasörünü Seçin", current_path or ""
+            None, tr("backend.pick_folder", "Select the RPG Maker game folder"), current_path or ""
         )
         if folder:
             self.setProjectPath(folder)
@@ -835,9 +929,10 @@ class EditorBackend(QObject):
         if not project_path or not os.path.exists(project_path):
             return
 
-        if self._is_scanning:
+        if self._is_scanning or self._is_saving:
             return
 
+        self._stop_auto_translate()
         self._scan_attempted = True
         self.projectLoadedChanged.emit()
 
@@ -1051,7 +1146,7 @@ class EditorBackend(QObject):
     ) -> None:
         """Perform escape-code safe batch replacement across translations."""
         if not self._store or not search_term:
-            self.batchReplaceFinished.emit(0, "Arama terimi boş olamaz.")
+            self.batchReplaceFinished.emit(0, tr("backend.replace_empty", "The search term cannot be empty."))
             return
 
         filt_f = "all" if file_filter in ("Tüm Dosyalar", "all", "") else file_filter
@@ -1065,7 +1160,11 @@ class EditorBackend(QObject):
 
         self._refresh_page()
         self._refresh_stats()
-        msg = f"{count} metin güvenli şekilde güncellendi." if count > 0 else "Değiştirilecek eşleşme bulunamadı."
+        msg = (
+            tr("backend.replace_done", "{count} texts updated safely.", count=count)
+            if count > 0
+            else tr("backend.replace_none", "No matches found to replace.")
+        )
         self.batchReplaceFinished.emit(count, msg)
 
     @pyqtSlot(str, result=int)
@@ -1094,14 +1193,14 @@ class EditorBackend(QObject):
     ) -> None:
         """Launch AutoTranslateWorker to translate untranslated strings in the editor database."""
         if not self._store or not self._project_loaded:
-            self.autoTranslateFinished.emit(False, "Proje henüz taranmadı.")
+            self.autoTranslateFinished.emit(False, tr("backend.auto_not_scanned", "The project has not been scanned yet."))
             return
-        if self._is_auto_translating or self._is_scanning:
+        if self._is_auto_translating or self._is_scanning or self._is_saving:
             return
 
         self._is_auto_translating = True
         self._auto_translate_progress = 0
-        self._auto_translate_status = "Başlatılıyor…"
+        self._auto_translate_status = tr("backend.auto_starting", "Starting…")
         self.autoTranslateProgressChanged.emit()
 
         settings = self.settings_backend.get_dict() if hasattr(self.settings_backend, "get_dict") else {}
@@ -1156,13 +1255,13 @@ class EditorBackend(QObject):
         self._auto_translate_status = msg
         self.autoTranslateProgressChanged.emit()
 
-    def _on_auto_translate_finished(self, count: int, msg: str) -> None:
+    def _on_auto_translate_finished(self, count: int, msg: str, ok: bool = True) -> None:
         self._is_auto_translating = False
         self._auto_translate_progress = 100 if count > 0 else 0
         self._auto_translate_status = msg
         self.autoTranslateProgressChanged.emit()
 
-        success = count > 0 or "bulunamadı" in msg
+        success = ok
         self.autoTranslateFinished.emit(success, msg)
 
         if count > 0:
@@ -1171,37 +1270,179 @@ class EditorBackend(QObject):
 
         self._auto_translate_worker = None
 
-    @pyqtSlot()
-    def saveChanges(self) -> None:
-        """Surgically save modified files, take atomic backups, and update translation cache."""
-        if not self._store or self._modified_count == 0:
-            self.saveFinished.emit(True, "Kaydedilecek değişiklik bulunmuyor.")
-            return
+    @pyqtProperty(bool, notify=isSavingChanged)
+    def isSaving(self) -> bool:
+        return self._is_saving
 
+    def _prepare_save(self) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]] | None:
+        """Collect pending edits on the UI thread; return None when there is nothing to save."""
+        if not self._store or self._modified_count == 0:
+            self.saveFinished.emit(True, tr("backend.save_nothing", "No changes to save."))
+            return None
         changes_by_file, originals_by_file = self._store.get_modified_entries()
         if not changes_by_file:
-            self.saveFinished.emit(True, "Kaydedilecek değişiklik bulunmuyor.")
-            return
+            self.saveFinished.emit(True, tr("backend.save_nothing", "No changes to save."))
+            return None
+        return changes_by_file, originals_by_file
 
+    @pyqtSlot()
+    def saveChanges(self) -> None:
+        """Save modified files and wait for the result (blocking; used by tests and scripts)."""
+        job = self._prepare_save()
+        if job is not None:
+            self._finish_save(self._run_save(*job))
+
+    @pyqtSlot()
+    def saveChangesInBackground(self) -> None:
+        """Save on a worker thread so parsing, validation and disk writes never freeze the UI."""
+        if self._is_saving:
+            return
+        job = self._prepare_save()
+        if job is None:
+            return
+        self._is_saving = True
+        self.isSavingChanged.emit()
+
+        def work() -> None:
+            try:
+                result = self._run_save(*job)
+            except Exception as exc:  # setup failures happen before _run_save's own guard
+                self.logger.error(f"Editor save failed: {exc}")
+                result = {"saved": [], "failed": [], "refresh_patch": False, "error": str(exc)}
+            self._saveWorkDone.emit(result)
+
+        threading.Thread(target=work, name="EditorSave", daemon=True).start()
+
+    def _finish_save(self, result: dict[str, Any]) -> None:
+        """Apply a save result on the UI thread: refresh views and notify."""
+        if self._is_saving:
+            self._is_saving = False
+            self.isSavingChanged.emit()
+        if result.get("refresh_patch") and hasattr(self.app_backend, "_refresh_patch_status"):
+            self.app_backend._refresh_patch_status()
+        error = result.get("error")
+        if error:
+            self.saveFinished.emit(False, tr("backend.save_error", "Save error: {error}", error=error))
+            return
+        if self._store is not None:
+            self._refresh_page()
+            self._refresh_stats()
+        saved_files = result.get("saved", [])
+        failed_files = result.get("failed", [])
+        if failed_files:
+            names = ", ".join(os.path.basename(path) for path in failed_files[:5])
+            more = " ..." if len(failed_files) > 5 else ""
+            self.saveFinished.emit(
+                False,
+                tr(
+                    "backend.save_partial",
+                    "{saved} files saved, {failed} could not be saved: {names}. "
+                    "Your edits are kept; see the log for details.",
+                    saved=len(saved_files), failed=len(failed_files), names=names + more,
+                ),
+            )
+        else:
+            self.saveFinished.emit(True, tr("backend.save_ok", "{count} files saved and backed up.", count=len(saved_files)))
+
+    def _run_save(
+        self,
+        changes_by_file: dict[str, dict[str, str]],
+        originals_by_file: dict[str, dict[str, str]],
+    ) -> dict[str, Any]:
+        """Surgically save modified files, take atomic backups, and update translation cache.
+
+        Safe to run off the UI thread: it touches no Qt view state and returns a result dict.
+        """
         settings = self.settings_backend.get_dict() if hasattr(self.settings_backend, "get_dict") else {}
         target_lang = settings.get("target_lang", "tr")
         source_lang = settings.get("source_lang", "auto")
 
+        from src.core.parsers.localization_surfaces import discover_external_localization_surfaces
         from src.core.translation_pipeline import TranslationPipeline
         pipeline = TranslationPipeline(settings)
+        data_dir = pipeline._find_data_dir(self.projectPath) if self.projectPath else None
+        if data_dir:
+            project_root = os.path.dirname(data_dir)
+            plugin_js = pipeline._find_file_in_subdir_case_insensitive(project_root, "js", "plugins.js")
+            if not plugin_js:
+                plugin_js = pipeline._find_file_in_subdir_case_insensitive(
+                    os.path.dirname(project_root), "js", "plugins.js"
+                )
+            discovery = discover_external_localization_surfaces(project_root, plugin_js, settings)
+            settings.update(discovery.settings_updates)
         # Default backup dir (.rpgm_backup next to each file) — never the game folder itself.
         backup_mgr = BackupManager()
         saved_files: list[str] = []
+        failed_files: list[str] = []
+        refresh_patch = False
+
+        web_root = resolve_mv_mz_web_root(self.projectPath)
+        patch_mgr = PatchManager(web_root) if web_root else None
+        use_patch_mode = bool(
+            patch_mgr is not None
+            and (patch_mgr.is_installed() or settings.get("mv_mz_patch_mode", True))
+        )
+        patch_overlay_entries: dict[str, OverlayFileEntry] = {}
+        patch_ui_strings: dict[str, str] = {}
 
         try:
             for fp, changes in changes_by_file.items():
                 if not os.path.exists(fp):
+                    failed_files.append(fp)
                     continue
 
                 file_ext = os.path.splitext(fp)[1].lower()
                 from src.core.parser_factory import get_parser
                 parser = get_parser(fp, settings)
                 if not parser:
+                    failed_files.append(fp)
+                    continue
+
+                rel_url = patch_mgr.to_rel_url(fp) if (use_patch_mode and patch_mgr) else None
+                if (
+                    use_patch_mode
+                    and patch_mgr is not None
+                    and rel_url
+                    and file_ext == ".js"
+                    and os.path.basename(fp).lower() != "plugins.js"
+                ):
+                    orig_file_map = originals_by_file.get(fp, {})
+                    ui_updates = self._extract_ui_string_updates(changes, orig_file_map)
+                    if ui_updates:
+                        patch_ui_strings.update(ui_updates)
+                        if pipeline.cache:
+                            for orig_text, trans_text in ui_updates.items():
+                                pipeline.cache.set(orig_text, trans_text, source_lang, target_lang)
+                        saved_files.append(fp)
+                    continue
+                if use_patch_mode and patch_mgr is not None and rel_url and file_ext != ".js":
+                    try:
+                        existing_overlay = patch_mgr.get_overlay_path(fp)
+                        if existing_overlay:
+                            with patch_mgr.stage_overlay(fp, existing_overlay) as staged_path:
+                                new_data = parser.apply_translation(staged_path, changes)
+                        else:
+                            new_data = parser.apply_translation(fp, changes)
+                        if new_data is None:
+                            reason = getattr(parser, "last_apply_error", None)
+                            self.logger.warning(f"Failed to apply translations to {fp}: {reason or 'no data'}")
+                            failed_files.append(fp)
+                            continue
+
+                        payload = self._serialize_for_write(fp, file_ext, parser, new_data)
+                        overlay_entry = patch_mgr.write_overlay_file(fp, payload)
+                        patch_overlay_entries[rel_url] = overlay_entry
+
+                        if pipeline.cache:
+                            orig_file_map = originals_by_file.get(fp, {})
+                            for jp, trans_text in changes.items():
+                                orig_text = orig_file_map.get(jp, trans_text)
+                                pipeline.cache.set(orig_text, trans_text, source_lang, target_lang)
+
+                        saved_files.append(fp)
+                    except Exception as file_exc:
+                        self.logger.error(f"Error saving overlay for {fp}: {file_exc}")
+                        failed_files.append(fp)
                     continue
 
                 # 1. Take atomic backup
@@ -1213,6 +1454,7 @@ class EditorBackend(QObject):
                     if new_data is None:
                         reason = getattr(parser, "last_apply_error", None)
                         self.logger.warning(f"Failed to apply translations to {fp}: {reason or 'no data'}")
+                        failed_files.append(fp)
                         continue
 
                     # 3. Pre-write validation & serialization (same guards as the pipeline)
@@ -1233,33 +1475,69 @@ class EditorBackend(QObject):
                     saved_files.append(fp)
                 except Exception as file_exc:
                     self.logger.error(f"Error saving {fp}: {file_exc}")
+                    failed_files.append(fp)
                     backups = backup_mgr.get_backups_for_file(fp)
                     if backups:
                         backup_mgr.restore_backup(backups[-1], fp)
                         self.logger.info(f"Restored {fp} from backup following save error")
+
+            if patch_mgr is not None and (patch_overlay_entries or patch_ui_strings):
+                engine_code = getattr(self.app_backend, "detectedEngineCode", "") or (
+                    "mv" if os.path.basename(patch_mgr.web_root).lower() == "www" else "mz"
+                )
+                ui_rel = patch_mgr.write_ui_strings(patch_ui_strings) if patch_ui_strings else None
+                patch_mgr.register_runtime_plugin(backup_mgr)
+                patch_mgr.finalize_manifest(
+                    patch_overlay_entries,
+                    engine=engine_code,
+                    target_lang=target_lang,
+                    ui_strings_file=ui_rel,
+                    merge_existing=True,
+                )
+                refresh_patch = True
 
             if pipeline.cache:
                 pipeline.cache.save()
 
             if saved_files:
                 backup_mgr.create_session_manifest()
-                self._store.mark_saved(saved_files)
+                self._store.mark_saved(
+                    saved_files,
+                    saved_changes={fp: changes_by_file[fp] for fp in saved_files if fp in changes_by_file},
+                )
 
                 # Automatically isolate conflicting WOLF archives if WOLF project was saved
                 try:
                     from src.core.parsers.wolf_isolation import isolate_conflicting_wolf_archives
-                    isolated = isolate_conflicting_wolf_archives(project_dir)
+                    isolated = isolate_conflicting_wolf_archives(self.projectPath)
                     if isolated:
                         self.logger.info("Isolated %d conflicting WOLF archive(s): %s", len(isolated), ", ".join(isolated))
                 except Exception as iso_err:
                     self.logger.warning("Failed to isolate WOLF archives during save: %s", iso_err)
 
-            self._refresh_page()
-            self._refresh_stats()
-            self.saveFinished.emit(True, f"{len(saved_files)} dosya başarıyla kaydedildi ve yedeklendi.")
+            return {"saved": saved_files, "failed": failed_files, "refresh_patch": refresh_patch}
         except Exception as exc:
             self.logger.error(f"Error during editor save: {exc}")
-            self.saveFinished.emit(False, f"Kaydetme hatası: {exc}")
+            return {"saved": saved_files, "failed": failed_files, "refresh_patch": refresh_patch, "error": str(exc)}
+
+    @staticmethod
+    def _extract_ui_string_updates(
+        changes: dict[str, str],
+        orig_file_map: dict[str, str],
+    ) -> dict[str, str]:
+        """Map changed JS UI entry keys back to original->translated pairs."""
+        updates: dict[str, str] = {}
+        for json_path, trans_text in changes.items():
+            orig_text = orig_file_map.get(json_path)
+            if (
+                isinstance(orig_text, str)
+                and isinstance(trans_text, str)
+                and orig_text
+                and trans_text
+                and orig_text != trans_text
+            ):
+                updates[orig_text] = trans_text
+        return updates
 
     @staticmethod
     def _serialize_for_write(fp: str, file_ext: str, parser: Any, new_data: Any) -> bytes:
@@ -1326,8 +1604,20 @@ class EditorBackend(QObject):
 
         raise ValueError(f"Unsupported extension for editor save: {file_ext}")
 
+    def _stop_auto_translate(self) -> None:
+        """Cancel a running auto-translate job before its SQLite store is closed or replaced."""
+        worker = self._auto_translate_worker
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait(5000)
+        self._auto_translate_worker = None
+        if self._is_auto_translating:
+            self._is_auto_translating = False
+            self.autoTranslateProgressChanged.emit()
+
     def _on_project_path_changed(self, new_path: str = "") -> None:
         """Clear stale editor state when another tab changes the active folder."""
+        self._stop_auto_translate()
         if self._scan_worker and self._scan_worker.isRunning():
             try:
                 self._scan_worker.progress.disconnect()

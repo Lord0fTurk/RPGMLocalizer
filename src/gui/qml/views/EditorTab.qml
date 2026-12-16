@@ -12,8 +12,8 @@ Item {
 
     // Reusable Card container
     component AppCard: Rectangle {
-        color: t ? t.bg3 : "#22222f"
-        border.color: t ? t.border1 : "#2e2e3e"
+        color: Theme.bg3
+        border.color: Theme.border1
         border.width: 1
         radius: 12
     }
@@ -136,7 +136,7 @@ Item {
                     text: localeManager.strings.editor.header_title
                     font.pixelSize: 18
                     font.bold: true
-                    color: t ? t.textPrimary : "#ffffff"
+                    color: Theme.textPrimary
                 }
                 Text {
                     text: !editorBackend.projectPath
@@ -151,7 +151,7 @@ Item {
                                         : localeManager.strings.editor.status_no_data)
                                     : localeManager.strings.editor.status_waiting)))
                     font.pixelSize: 12
-                    color: (editorBackend.isScanning || editorBackend.isAutoTranslating) ? "#ffaa00" : (t ? t.textSecondary : "#9a9ab2")
+                    color: (editorBackend.isScanning || editorBackend.isAutoTranslating) ? Theme.statusWarning : Theme.textSecondary
                 }
             }
 
@@ -159,6 +159,7 @@ Item {
 
             // Rescan Button
             TactileButton {
+                glyph: Icons.refreshCw
                 label: editorBackend.scanAttempted ? localeManager.strings.editor.rescan_button : (localeManager.strings.editor.load_project_button || "Projeyi Yükle")
                 variant: "ghost"
                 enabled_: !editorBackend.isScanning && !appBackend.isRunning && !editorBackend.isAutoTranslating && editorBackend.projectPath.length > 0
@@ -167,6 +168,7 @@ Item {
 
             // Auto Translate All button
             TactileButton {
+                glyph: Icons.sparkles
                 label: editorBackend.isAutoTranslating
                     ? I18n.format(localeManager.strings.editor.auto_translate_cancel_button, {progress: editorBackend.autoTranslateProgress})
                     : (localeManager.strings.editor.auto_translate_all_button + (editorBackend.untranslatedCount > 0 ? " (" + editorBackend.untranslatedCount + ")" : ""))
@@ -183,6 +185,7 @@ Item {
 
             // Batch Replace Button
             TactileButton {
+                glyph: Icons.replace
                 label: localeManager.strings.editor.batch_replace_button
                 variant: "ghost"
                 enabled_: editorBackend.projectLoaded && !editorBackend.isScanning && !editorBackend.isAutoTranslating && !appBackend.isRunning
@@ -191,14 +194,15 @@ Item {
 
             // Save Changes Button
             TactileButton {
+                glyph: Icons.save
                 label: editorBackend.modifiedCount > 0
                     ? I18n.format(localeManager.strings.editor.save_button_with_count, {count: editorBackend.modifiedCount})
                     : localeManager.strings.editor.save_button
                 variant: editorBackend.modifiedCount > 0 ? "accent" : "ghost"
-                enabled_: (editorBackend.hasUnsavedChanges || root.hasPendingEdit) && !editorBackend.isScanning && !editorBackend.isAutoTranslating && !appBackend.isRunning
+                enabled_: (editorBackend.hasUnsavedChanges || root.hasPendingEdit) && !editorBackend.isScanning && !editorBackend.isAutoTranslating && !editorBackend.isSaving && !appBackend.isRunning
                 onClicked: {
                     root.flushPendingEdit()
-                    editorBackend.saveChanges()
+                    editorBackend.saveChangesInBackground()
                 }
             }
         }
@@ -209,7 +213,7 @@ Item {
             height: editorBackend.isAutoTranslating ? 6 : 0
             Behavior on height { NumberAnimation { duration: 200 } }
             radius: 3
-            color: t ? t.border1 : "#2e2e3e"
+            color: Theme.border1
             clip: true
             visible: height > 0
 
@@ -217,7 +221,7 @@ Item {
                 width: parent.width * (editorBackend.autoTranslateProgress / 100)
                 height: parent.height
                 radius: parent.radius
-                color: "#ffaa00"
+                color: Theme.statusWarning
                 Behavior on width { NumberAnimation { duration: 300 } }
             }
         }
@@ -239,17 +243,19 @@ Item {
                 Rectangle {
                     width: 36; height: 36; radius: 8
                     color: editorBackend.isScanning 
-                        ? Qt.rgba(255, 170, 0, 0.15)
-                        : (editorBackend.projectLoaded ? Qt.rgba(124, 108, 248, 0.2) : Qt.rgba(255, 255, 255, 0.05))
+                        ? Theme.alpha(Theme.statusWarning, 0.15)
+                        : (editorBackend.projectLoaded ? Theme.alpha(Theme.accent, 0.2) : Theme.overlayHover)
                     border.color: editorBackend.isScanning
-                        ? "#ffaa00"
-                        : (editorBackend.projectLoaded ? Qt.rgba(124, 108, 248, 0.4) : (t ? t.border1 : "#2e2e3e"))
+                        ? Theme.statusWarning
+                        : (editorBackend.projectLoaded ? Theme.alpha(Theme.accent, 0.4) : Theme.border1)
                     border.width: 1
 
                     Text {
                         id: gameIconText
                         anchors.centerIn: parent
-                        text: editorBackend.isScanning ? "🔄" : (editorBackend.projectLoaded ? "🎮" : "📂")
+                        text: editorBackend.isScanning ? Icons.refreshCw : (editorBackend.projectLoaded ? Icons.gamepad2 : Icons.folderOpen)
+                        font.family: Icons.family
+                        color: editorBackend.projectLoaded ? Theme.accentHover : Theme.textSecondary
                         font.pixelSize: 16
 
                         RotationAnimator on rotation {
@@ -272,7 +278,7 @@ Item {
                             text: editorBackend.projectName ? editorBackend.projectName : localeManager.strings.editor.no_game_folder_selected
                             font.pixelSize: 13
                             font.bold: true
-                            color: t ? t.textPrimary : "#ffffff"
+                            color: Theme.textPrimary
                             elide: Text.ElideRight
                         }
 
@@ -283,13 +289,19 @@ Item {
                             width: badgeText.implicitWidth + 14
                             radius: 10
                             color: editorBackend.isScanning
-                                ? Qt.rgba(255, 170, 0, 0.18)
+                                ? Theme.alpha(Theme.statusWarning, 0.18)
                                 : (editorBackend.projectLoaded
-                                    ? Qt.rgba(76, 175, 80, 0.15)
-                                    : Qt.rgba(244, 67, 54, 0.15))
+                                    ? Theme.alpha(Theme.statusSuccess, 0.15)
+                                    : (!editorBackend.scanAttempted
+                                        ? Theme.overlayHover
+                                        : Theme.alpha(Theme.statusDanger, 0.15)))
                             border.color: editorBackend.isScanning
-                                ? "#ffaa00"
-                                : (editorBackend.projectLoaded ? "#4caf50" : "#f44336")
+                                ? Theme.statusWarning
+                                : (editorBackend.projectLoaded
+                                    ? Theme.statusSuccess
+                                    : (!editorBackend.scanAttempted
+                                        ? Theme.border2
+                                        : Theme.statusDanger))
                             border.width: 1
                             visible: editorBackend.projectPath.length > 0
 
@@ -307,10 +319,14 @@ Item {
                                     ? (localeManager.strings.editor.scanning_badge + getAnimatedDots())
                                     : (editorBackend.projectLoaded
                                         ? I18n.format(localeManager.strings.editor.text_count_badge, {count: editorBackend.totalProjectCount})
-                                        : localeManager.strings.editor.no_data_badge)
+                                        : (!editorBackend.scanAttempted
+                                            ? (localeManager.strings.editor.not_loaded_badge || "Not Loaded")
+                                            : localeManager.strings.editor.no_data_badge))
                                 font.pixelSize: 10
                                 font.bold: true
-                                color: parent.border.color
+                                color: (!editorBackend.isScanning && !editorBackend.projectLoaded && !editorBackend.scanAttempted)
+                                    ? Theme.textSecondary
+                                    : parent.border.color
                             }
                         }
                     }
@@ -320,7 +336,7 @@ Item {
                             ? editorBackend.projectPath
                             : localeManager.strings.editor.drop_placeholder
                         font.pixelSize: 11
-                        color: t ? t.textMuted : "#777790"
+                        color: Theme.textMuted
                         elide: Text.ElideMiddle
                         Layout.fillWidth: true
                     }
@@ -337,7 +353,7 @@ Item {
                                 text: editorBackend.scanProgressText || localeManager.strings.editor.parsing_files
                                 font.pixelSize: 10
                                 font.bold: true
-                                color: "#ffaa00"
+                                color: Theme.statusWarning
                                 elide: Text.ElideMiddle
                                 Layout.fillWidth: true
                             }
@@ -345,7 +361,7 @@ Item {
                                 text: editorBackend.scanProgressCurrent + "%"
                                 font.pixelSize: 10
                                 font.bold: true
-                                color: "#ffaa00"
+                                color: Theme.statusWarning
                             }
                         }
 
@@ -353,19 +369,19 @@ Item {
                             Layout.fillWidth: true
                             height: 4
                             radius: 2
-                            color: Qt.rgba(255, 255, 255, 0.08)
+                            color: Theme.overlayPress
                             clip: true
 
                             Rectangle {
                                 height: parent.height
                                 radius: 2
                                 width: Math.max(6, parent.width * (Math.max(editorBackend.scanProgressCurrent, 5) / 100))
-                                color: "#ffaa00"
+                                color: Theme.statusWarning
                                 Behavior on width { NumberAnimation { duration: 200; easing.type: Easing.OutQuad } }
 
                                 Rectangle {
                                     anchors.fill: parent
-                                    color: Qt.rgba(255, 255, 255, 0.4)
+                                    color: Theme.alpha(Theme.white, 0.4)
                                     SequentialAnimation on opacity {
                                         loops: Animation.Infinite
                                         running: editorBackend.isScanning
@@ -413,9 +429,9 @@ Item {
                             property bool isSelected: editorBackend.selectedCategory === modelData.key
 
                             color: isSelected 
-                                ? (t ? t.accent : "#7c6cf8") 
-                                : (catMouse.containsMouse ? (t ? t.bgHover : "#32324a") : (t ? t.bg4 : "#2a2a3a"))
-                            border.color: isSelected ? "transparent" : (t ? t.border1 : "#2e2e3e")
+                                ? Theme.accent 
+                                : (catMouse.containsMouse ? Theme.bgHover : Theme.bg4)
+                            border.color: isSelected ? "transparent" : Theme.border1
                             border.width: 1
 
                             Text {
@@ -424,7 +440,7 @@ Item {
                                 text: localeManager.strings.editor.category_labels[modelData.key] || modelData.label
                                 font.pixelSize: 11
                                 font.bold: isSelected
-                                color: isSelected ? "#ffffff" : (t ? t.textSecondary : "#bbbbd0")
+                                color: isSelected ? Theme.textOnAccent : Theme.textSecondary
                             }
 
                             MouseArea {
@@ -449,20 +465,20 @@ Item {
                         Layout.minimumWidth: 200
                         height: 34
                         radius: 8
-                        color: t ? t.bg2 : "#1a1a24"
-                        border.color: searchInput.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                        color: Theme.bg2
+                        border.color: searchInput.activeFocus ? Theme.accent : Theme.border1
 
                         RowLayout {
                             anchors { fill: parent; leftMargin: 8; rightMargin: 8 }
                             spacing: 6
 
-                            Text { text: "🔍"; font.pixelSize: 12; opacity: 0.6 }
+                            Icon { glyph: Icons.search; size: 13; color: Theme.textMuted }
 
                             TextInput {
                                 id: searchInput
                                 Layout.fillWidth: true
                                 verticalAlignment: TextInput.AlignVCenter
-                                color: t ? t.textPrimary : "#ffffff"
+                                color: Theme.textPrimary
                                 font.pixelSize: 12
                                 selectByMouse: true
                                 text: editorBackend.searchQuery
@@ -470,7 +486,7 @@ Item {
 
                                 Text {
                                     text: localeManager.strings.editor.search_placeholder
-                                    color: t ? t.textMuted : "#666677"
+                                    color: Theme.textMuted
                                     font.pixelSize: 12
                                     visible: !searchInput.text && !searchInput.activeFocus
                                     anchors.verticalCenter: parent.verticalCenter
@@ -478,9 +494,10 @@ Item {
                             }
 
                             Text {
-                                text: "✕"
+                                text: Icons.x
+                                font.family: Icons.family
                                 font.pixelSize: 11
-                                color: t ? t.textMuted : "#777790"
+                                color: Theme.textMuted
                                 visible: searchInput.text.length > 0
                                 MouseArea {
                                     anchors.fill: parent
@@ -518,14 +535,14 @@ Item {
                         }
 
                         background: Rectangle {
-                            color: t ? t.bg4 : "#2a2a3a"
-                            border.color: t ? t.border2 : "#3d3d55"
+                            color: Theme.bg4
+                            border.color: Theme.border2
                             border.width: 1
                             radius: 8
                         }
                         contentItem: Text {
                             text: fileCombo.displayText
-                            color: t ? t.textPrimary : "#ffffff"
+                            color: Theme.textPrimary
                             font.pixelSize: 12
                             leftPadding: 8
                             verticalAlignment: Text.AlignVCenter
@@ -551,9 +568,9 @@ Item {
                                 property bool isSelected: editorBackend.selectedStatus === modelData.key
 
                                 color: isSelected 
-                                    ? (t ? t.accentGlow : "#3a346e") 
-                                    : (statusMouse.containsMouse ? (t ? t.bgHover : "#32324a") : (t ? t.bg4 : "#2a2a3a"))
-                                border.color: isSelected ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                                    ? Theme.accentGlow 
+                                    : (statusMouse.containsMouse ? Theme.bgHover : Theme.bg4)
+                                border.color: isSelected ? Theme.accent : Theme.border1
                                 border.width: 1
 
                                 Text {
@@ -561,7 +578,7 @@ Item {
                                     anchors.centerIn: parent
                                     text: modelData.label
                                     font.pixelSize: 11
-                                    color: isSelected ? (t ? t.accentLight : "#c4b5fd") : (t ? t.textSecondary : "#bbbbd0")
+                                    color: isSelected ? Theme.accentLight : Theme.textSecondary
                                 }
 
                                 MouseArea {
@@ -594,7 +611,7 @@ Item {
                 Rectangle {
                     Layout.fillWidth: true
                     height: 32
-                    color: t ? t.bg4 : "#2a2a3a"
+                    color: Theme.bg4
 
                     RowLayout {
                         anchors.fill: parent
@@ -602,11 +619,11 @@ Item {
                         anchors.rightMargin: 12
                         spacing: 8
 
-                        Text { width: 24; text: "●"; font.pixelSize: 11; color: t ? t.textMuted : "#666677" }
-                        Text { width: 120; text: localeManager.strings.editor.col_file; font.pixelSize: 11; font.bold: true; color: t ? t.textSecondary : "#bbbbd0"; elide: Text.ElideRight }
-                        Text { width: 90;  text: localeManager.strings.editor.col_category; font.pixelSize: 11; font.bold: true; color: t ? t.textSecondary : "#bbbbd0"; elide: Text.ElideRight }
-                        Text { Layout.fillWidth: true; text: localeManager.strings.editor.col_original; font.pixelSize: 11; font.bold: true; color: t ? t.textSecondary : "#bbbbd0"; elide: Text.ElideRight }
-                        Text { Layout.fillWidth: true; text: localeManager.strings.editor.col_translation; font.pixelSize: 11; font.bold: true; color: t ? t.textSecondary : "#bbbbd0"; elide: Text.ElideRight }
+                        Text { Layout.preferredWidth: 8; text: "●"; font.pixelSize: 8; color: Theme.textMuted; horizontalAlignment: Text.AlignHCenter }
+                        Text { Layout.preferredWidth: 120; text: localeManager.strings.editor.col_file; font.pixelSize: 11; font.bold: true; color: Theme.textSecondary; elide: Text.ElideRight }
+                        Text { Layout.preferredWidth: 90; text: localeManager.strings.editor.col_category; font.pixelSize: 11; font.bold: true; color: Theme.textSecondary; elide: Text.ElideRight }
+                        Text { Layout.fillWidth: true; text: localeManager.strings.editor.col_original; font.pixelSize: 11; font.bold: true; color: Theme.textSecondary; elide: Text.ElideRight }
+                        Text { Layout.fillWidth: true; text: localeManager.strings.editor.col_translation; font.pixelSize: 11; font.bold: true; color: Theme.textSecondary; elide: Text.ElideRight }
                     }
                 }
 
@@ -632,12 +649,14 @@ Item {
                         Text {
                             Layout.alignment: Qt.AlignHCenter
                             text: !editorBackend.projectPath
-                                ? "📂"
+                                ? Icons.folderOpen
                                 : editorBackend.isScanning
-                                    ? "🔄"
+                                    ? Icons.refreshCw
                                 : (!editorBackend.projectLoaded
-                                    ? (editorBackend.scanAttempted ? "⚠️" : "📂")
-                                    : (editorBackend.totalProjectCount === 0 ? "⚠️" : "🔍"))
+                                    ? (editorBackend.scanAttempted ? Icons.triangleAlert : Icons.folderOpen)
+                                    : (editorBackend.totalProjectCount === 0 ? Icons.triangleAlert : Icons.search))
+                            font.family: Icons.family
+                            color: Theme.textMuted
                             font.pixelSize: 36
                         }
 
@@ -648,7 +667,7 @@ Item {
                             wrapMode: Text.Wrap
                             font.bold: true
                             font.pixelSize: 15
-                            color: t ? t.textPrimary : "#ffffff"
+                            color: Theme.textPrimary
                             text: !editorBackend.projectPath
                                 ? localeManager.strings.editor.empty_no_folder_title
                                 : editorBackend.isScanning
@@ -667,7 +686,7 @@ Item {
                             horizontalAlignment: Text.AlignHCenter
                             wrapMode: Text.Wrap
                             font.pixelSize: 12
-                            color: t ? t.textMuted : "#777790"
+                            color: Theme.textMuted
                             text: !editorBackend.projectPath
                                 ? localeManager.strings.editor.empty_no_folder_desc
                                 : editorBackend.isScanning
@@ -717,12 +736,12 @@ Item {
                         property bool isSelected: editorBackend.selectedEntry.id === model.entryId
 
                         color: isSelected 
-                            ? (t ? t.accentGlow : "#38326b") 
-                            : (rowMouse.containsMouse ? (t ? t.bgHover : "#28283a") : "transparent")
+                            ? Theme.accentGlow 
+                            : (rowMouse.containsMouse ? Theme.bgHover : "transparent")
 
                         Rectangle {
                             width: parent.width; height: 1
-                            color: t ? t.border1 : "#2e2e3e"
+                            color: Theme.border1
                             anchors.bottom: parent.bottom
                         }
 
@@ -734,33 +753,33 @@ Item {
 
                             // Status Dot
                             Rectangle {
-                                width: 8; height: 8; radius: 4
+                                Layout.preferredWidth: 8; Layout.preferredHeight: 8; radius: 4
                                 color: {
-                                    if (model.hasWarning) return "#f59e0b" // warning orange
-                                    if (model.isModified) return "#38bdf8" // modified cyan
-                                    if (model.translatedText && model.translatedText !== model.originalText) return "#10b981" // translated green
-                                    return "#6b7280" // untranslated grey
+                                    if (model.hasWarning) return Theme.statusWarning // warning orange
+                                    if (model.isModified) return Theme.statusInfo // modified cyan
+                                    if (model.translatedText && model.translatedText !== model.originalText) return Theme.statusSuccess // translated green
+                                    return Theme.textMuted // untranslated grey
                                 }
                             }
 
                             // File Name
                             Text {
-                                width: 120
+                                Layout.preferredWidth: 120
                                 text: model.fileName
                                 font.pixelSize: 11
-                                color: t ? t.textSecondary : "#bbbbd0"
+                                color: Theme.textSecondary
                                 elide: Text.ElideMiddle
                             }
 
                             // Category Badge
                             Rectangle {
-                                width: 80; height: 20; radius: 4
-                                color: t ? t.bg4 : "#2a2a3a"
+                                Layout.preferredWidth: 90; Layout.preferredHeight: 20; radius: 4
+                                color: Theme.bg4
                                 Text {
                                     anchors.centerIn: parent
                                     text: (localeManager.strings.editor.category_labels && localeManager.strings.editor.category_labels[model.category]) || model.categoryLabel
                                     font.pixelSize: 10
-                                    color: t ? t.textMuted : "#888899"
+                                    color: Theme.textMuted
                                     elide: Text.ElideRight
                                 }
                             }
@@ -770,7 +789,7 @@ Item {
                                 Layout.fillWidth: true
                                 text: model.originalText.replace(/\n/g, " ↵ ")
                                 font.pixelSize: 12
-                                color: t ? t.textPrimary : "#ffffff"
+                                color: Theme.textPrimary
                                 elide: Text.ElideRight
                             }
 
@@ -780,8 +799,8 @@ Item {
                                 text: model.translatedText.replace(/\n/g, " ↵ ")
                                 font.pixelSize: 12
                                 color: model.isModified 
-                                    ? (t ? t.accentLight : "#c4b5fd") 
-                                    : (t ? t.textSecondary : "#bbbbd0")
+                                    ? Theme.accentLight 
+                                    : Theme.textSecondary
                                 font.bold: model.isModified
                                 elide: Text.ElideRight
                             }
@@ -803,8 +822,8 @@ Item {
                 Rectangle {
                     Layout.fillWidth: true
                     height: 38
-                    color: t ? t.bg4 : "#252535"
-                    border.color: t ? t.border1 : "#2e2e3e"
+                    color: Theme.bg4
+                    border.color: Theme.border1
                     border.width: 1
 
                     RowLayout {
@@ -816,14 +835,14 @@ Item {
                         Text {
                             text: I18n.format(localeManager.strings.editor.pagination_label, {count: editorBackend.totalCount, page: editorBackend.currentPage, total: editorBackend.totalPages})
                             font.pixelSize: 11
-                            color: t ? t.textMuted : "#888899"
+                            color: Theme.textMuted
                         }
 
                         Item { Layout.fillWidth: true }
 
                         // First Page
                         TactileButton {
-                            label: "⏮"
+                            label: "«"
                             variant: "ghost"
                             implicitHeight: 28
                             implicitWidth: 32
@@ -833,7 +852,7 @@ Item {
 
                         // Prev Page
                         TactileButton {
-                            label: "◀"
+                            label: "‹"
                             variant: "ghost"
                             implicitHeight: 28
                             implicitWidth: 32
@@ -845,13 +864,13 @@ Item {
                             text: editorBackend.currentPage
                             font.pixelSize: 12
                             font.bold: true
-                            color: t ? t.accent : "#7c6cf8"
+                            color: Theme.accent
                             leftPadding: 6; rightPadding: 6
                         }
 
                         // Next Page
                         TactileButton {
-                            label: "▶"
+                            label: "›"
                             variant: "ghost"
                             implicitHeight: 28
                             implicitWidth: 32
@@ -861,7 +880,7 @@ Item {
 
                         // Last Page
                         TactileButton {
-                            label: "⏭"
+                            label: "»"
                             variant: "ghost"
                             implicitHeight: 28
                             implicitWidth: 32
@@ -880,13 +899,13 @@ Item {
                                 editorBackend.setPageSize(sizes[idx])
                             }
                             background: Rectangle {
-                                color: t ? t.bg3 : "#22222f"
-                                border.color: t ? t.border1 : "#2e2e3e"
+                                color: Theme.bg3
+                                border.color: Theme.border1
                                 radius: 6
                             }
                             contentItem: Text {
                                 text: parent.displayText
-                                color: t ? t.textPrimary : "#ffffff"
+                                color: Theme.textPrimary
                                 font.pixelSize: 11
                                 leftPadding: 6
                                 verticalAlignment: Text.AlignVCenter
@@ -918,10 +937,10 @@ Item {
                     spacing: 8
 
                     Text {
-                        text: (editorBackend.selectedEntry.file_name || "") + " ➔ " + (editorBackend.selectedEntry.json_path || "")
+                        text: (editorBackend.selectedEntry.file_name || "") + " → " + (editorBackend.selectedEntry.json_path || "")
                         font.pixelSize: 11
                         font.bold: true
-                        color: t ? t.textSecondary : "#bbbbd0"
+                        color: Theme.textSecondary
                     }
 
                     Item { Layout.fillWidth: true }
@@ -931,14 +950,14 @@ Item {
                         height: 20
                         implicitWidth: lineCountText.implicitWidth + 12
                         radius: 4
-                        color: (detailCard.liveLineCount > 4) ? "#ef4444" : (t ? t.bg4 : "#2a2a3a")
+                        color: (detailCard.liveLineCount > 4) ? Theme.statusDanger : Theme.bg4
                         Text {
                             id: lineCountText
                             anchors.centerIn: parent
                             text: I18n.format(localeManager.strings.editor.line_counter, {count: detailCard.liveLineCount})
                             font.pixelSize: 10
                             font.bold: true
-                            color: (detailCard.liveLineCount > 4) ? "#ffffff" : (t ? t.textMuted : "#888899")
+                            color: (detailCard.liveLineCount > 4) ? Theme.white : Theme.textMuted
                         }
                     }
 
@@ -947,15 +966,15 @@ Item {
                         height: 20
                         implicitWidth: warnText.implicitWidth + 12
                         radius: 4
-                        color: "#f59e0b"
+                        color: Theme.statusWarning
                         visible: Boolean(editorBackend.selectedEntry.has_warning)
                         Text {
                             id: warnText
                             anchors.centerIn: parent
-                            text: "⚠️ " + (editorBackend.selectedEntry.warning_msg || localeManager.strings.editor.escape_code_warning_fallback)
+                            text: (editorBackend.selectedEntry.warning_msg || localeManager.strings.editor.escape_code_warning_fallback)
                             font.pixelSize: 10
                             font.bold: true
-                            color: "#ffffff"
+                            color: Theme.textOnAccent
                         }
                     }
                 }
@@ -965,7 +984,7 @@ Item {
                     text: localeManager.strings.editor.prev_context_prefix + (editorBackend.selectedEntry.prev_context || "").replace(/\n/g, " ")
                     font.pixelSize: 11
                     font.italic: true
-                    color: t ? t.textMuted : "#666677"
+                    color: Theme.textMuted
                     visible: Boolean(editorBackend.selectedEntry.prev_context)
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -980,7 +999,7 @@ Item {
                     Text {
                         text: localeManager.strings.editor.add_code_label
                         font.pixelSize: 10
-                        color: t ? t.textMuted : "#666677"
+                        color: Theme.textMuted
                     }
 
                     Flow {
@@ -993,8 +1012,8 @@ Item {
                                 height: 18
                                 implicitWidth: chipText.implicitWidth + 8
                                 radius: 3
-                                color: t ? t.bg4 : "#2a2a3a"
-                                border.color: t ? t.accent : "#7c6cf8"
+                                color: Theme.bg4
+                                border.color: Theme.accent
                                 border.width: 1
 
                                 Text {
@@ -1003,7 +1022,7 @@ Item {
                                     text: modelData
                                     font.pixelSize: 9
                                     font.bold: true
-                                    color: t ? t.accentLight : "#c4b5fd"
+                                    color: Theme.accentLight
                                 }
                                 MouseArea {
                                     anchors.fill: parent
@@ -1036,8 +1055,8 @@ Item {
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
-                            color: t ? t.bg2 : "#1a1a24"
-                            border.color: t ? t.border1 : "#2e2e3e"
+                            color: Theme.bg2
+                            border.color: Theme.border1
                             radius: 8
 
                             ScrollView {
@@ -1047,7 +1066,7 @@ Item {
                                     text: editorBackend.selectedEntry.original_text || ""
                                     readOnly: true
                                     wrapMode: Text.Wrap
-                                    color: t ? t.textSecondary : "#bbbbd0"
+                                    color: Theme.textSecondary
                                     font.pixelSize: 12
                                     selectByMouse: true
                                 }
@@ -1065,8 +1084,8 @@ Item {
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
-                            color: t ? t.bg2 : "#1a1a24"
-                            border.color: transTextArea.activeFocus ? (t ? t.accent : "#7c6cf8") : (t ? t.border1 : "#2e2e3e")
+                            color: Theme.bg2
+                            border.color: transTextArea.activeFocus ? Theme.accent : Theme.border1
                             radius: 8
 
                             ScrollView {
@@ -1076,7 +1095,7 @@ Item {
                                     id: transTextArea
                                     text: editorBackend.selectedEntry.translated_text || ""
                                     wrapMode: Text.Wrap
-                                    color: t ? t.textPrimary : "#ffffff"
+                                    color: Theme.textPrimary
                                     font.pixelSize: 12
                                     selectByMouse: true
 
@@ -1097,7 +1116,7 @@ Item {
                     text: localeManager.strings.editor.next_context_prefix + (editorBackend.selectedEntry.next_context || "").replace(/\n/g, " ")
                     font.pixelSize: 11
                     font.italic: true
-                    color: t ? t.textMuted : "#666677"
+                    color: Theme.textMuted
                     visible: Boolean(editorBackend.selectedEntry.next_context)
                     elide: Text.ElideRight
                     Layout.fillWidth: true
@@ -1111,7 +1130,7 @@ Item {
                     Text {
                         text: localeManager.strings.editor.ctrl_enter_tip
                         font.pixelSize: 10
-                        color: t ? t.textMuted : "#666677"
+                        color: Theme.textMuted
                     }
 
                     Item { Layout.fillWidth: true }

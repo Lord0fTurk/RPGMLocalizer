@@ -9,6 +9,7 @@ Used by json_parser.py to find translatable text inside script calls.
 """
 import logging
 import re
+import threading
 from typing import List, Tuple, Optional
 
 try:
@@ -20,6 +21,7 @@ except ImportError:  # pragma: no cover - exercised through fallback behavior
     tree_sitter_javascript = None
 
 logger = logging.getLogger(__name__)
+_TREE_SITTER_LOCK = threading.RLock()
 
 
 class JSStringTokenizer:
@@ -35,10 +37,11 @@ class JSStringTokenizer:
     """
 
     def __init__(self) -> None:
-        self._language = self._build_language()
-        self._parser = Parser(self._language) if self._language is not None and Parser is not None else None
+        with _TREE_SITTER_LOCK:
+            self._language = self._build_language()
+            self._parser = Parser(self._language) if self._language is not None and Parser is not None else None
     
-    def extract_strings(self, js_code: str) -> List[Tuple[int, int, str, str]]:
+    def extract_strings(self, js_code: str, *, use_tree_sitter: bool = True) -> List[Tuple[int, int, str, str]]:
         """
         Extract all string literals from JavaScript code.
         
@@ -54,7 +57,7 @@ class JSStringTokenizer:
         if not js_code:
             return []
 
-        if self._parser is not None:
+        if use_tree_sitter and self._parser is not None:
             parsed = self._extract_strings_with_tree_sitter(js_code)
             if parsed:
                 return parsed
@@ -164,49 +167,48 @@ class JSStringTokenizer:
         if parser is None:
             return []
         source_bytes = js_code.encode("utf-8")
-        tree = getattr(parser, "parse")(source_bytes)
-        tokens: List[Tuple[int, int, str, str]] = []
 
-        # Build a byte-offset → char-offset mapping to handle multi-byte UTF-8
-        # characters. tree-sitter returns byte offsets; Python str indexing uses
-        # char offsets. Without this conversion, _is_in_comparison (and similar
-        # helpers) can raise IndexError on strings with non-ASCII characters.
         byte_to_char: list[int] = []
         for char_idx, ch in enumerate(js_code):
             byte_len = len(ch.encode("utf-8"))
             byte_to_char.extend([char_idx] * byte_len)
-        # Sentinel: one past the last char maps to len(js_code)
         byte_to_char.append(len(js_code))
 
-        for node in self._iter_string_nodes(tree.root_node):
-            raw_text = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
-            if not raw_text:
-                continue
-
-            if node.type == "template_string":
-                if any(child.type == "template_substitution" for child in node.named_children):
+        tokens: List[Tuple[int, int, str, str]] = []
+        with _TREE_SITTER_LOCK:
+            tree = getattr(parser, "parse")(source_bytes)
+            for node in self._iter_string_nodes(tree.root_node):
+                raw_text = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
+                if not raw_text:
                     continue
-                value = raw_text[1:-1] if len(raw_text) >= 2 else raw_text
-                quote = "`"
-            else:
-                quote = raw_text[0] if raw_text and raw_text[0] in ('"', "'") else '"'
-                value = self._decode_literal_value(raw_text, quote)
 
-            # Convert byte offsets → char offsets
-            char_start = byte_to_char[node.start_byte] if node.start_byte < len(byte_to_char) else len(js_code)
-            char_end = byte_to_char[node.end_byte] if node.end_byte < len(byte_to_char) else len(js_code)
+                if node.type == "template_string":
+                    if any(child.type == "template_substitution" for child in node.named_children):
+                        continue
+                    value = raw_text[1:-1] if len(raw_text) >= 2 else raw_text
+                    quote = "`"
+                else:
+                    quote = raw_text[0] if raw_text and raw_text[0] in ('"', "'") else '"'
+                    value = self._decode_literal_value(raw_text, quote)
 
-            tokens.append((char_start, char_end, value, quote))
+                char_start = byte_to_char[node.start_byte] if node.start_byte < len(byte_to_char) else len(js_code)
+                char_end = byte_to_char[node.end_byte] if node.end_byte < len(byte_to_char) else len(js_code)
+
+                tokens.append((char_start, char_end, value, quote))
 
         return tokens
 
     def _iter_string_nodes(self, node):
-        stack = [node]
-        while stack:
-            current = stack.pop()
+        cursor = node.walk()
+        while True:
+            current = cursor.node
             if current.type in {"string", "template_string"}:
                 yield current
-            stack.extend(reversed(current.children))
+            if cursor.goto_first_child():
+                continue
+            while not cursor.goto_next_sibling():
+                if not cursor.goto_parent():
+                    return
 
     def _decode_literal_value(self, raw_text: str, quote: str) -> str:
         if len(raw_text) < 2:

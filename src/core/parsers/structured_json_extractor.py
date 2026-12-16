@@ -121,7 +121,7 @@ class StructuredJsonExtractor:
     ) -> None:
         if not selector:
             if isinstance(node, str) and node.strip() and self._is_safe_to_translate(node, is_dialogue):
-                if self._is_known_asset_identifier and self._is_known_asset_identifier(node):
+                if self._is_known_asset_identifier and not is_dialogue and self._is_known_asset_identifier(node):
                     logger.debug(
                         "Structured extractor skipped asset-matching value %r at %s",
                         node, ".".join(path_parts),
@@ -176,16 +176,33 @@ class StructuredJsonExtractor:
                 continue
             self._extract_pages_with_priority(pages, event_index, entries)
 
-    def _page_has_conditions(self, page: dict) -> bool:
-        """Check if an event page has any condition that gates activation."""
-        cond = page.get("conditions")
-        if not isinstance(cond, dict):
+    @staticmethod
+    def _page_has_plugin_conditions(page: dict) -> bool:
+        """Detect common comment-based plugin page conditions (<Page Condition>, if(...), etc.)."""
+        commands = page.get("list")
+        if not isinstance(commands, list):
             return False
-        return any(
+        for cmd in commands:
+            if not isinstance(cmd, dict) or cmd.get("code") not in (108, 408):
+                continue
+            params = cmd.get("parameters")
+            if not isinstance(params, list) or not params or not isinstance(params[0], str):
+                continue
+            stripped = params[0].strip().lower()
+            if stripped.startswith(("<", "@", "if(", "if (", "cond(", "condition:")):
+                return True
+        return False
+
+    def _page_has_conditions(self, page: dict) -> bool:
+        """Check if an event page has any engine or plugin condition that gates activation."""
+        cond = page.get("conditions")
+        if isinstance(cond, dict) and any(
             cond.get(key, False)
             for key in ("switch1Valid", "switch2Valid", "variableValid",
                          "selfSwitchValid", "actorValid", "itemValid")
-        )
+        ):
+            return True
+        return self._page_has_plugin_conditions(page)
 
     def _extract_pages_with_priority(
         self, pages: list, parent_index: int, entries: List[ExtractionEntry],
@@ -235,6 +252,7 @@ class StructuredJsonExtractor:
             self._extract_event_list(commands, f"{event_index}.list", entries)
 
     def _extract_troop_pages(self, data: Any, entries: List[ExtractionEntry]) -> None:
+        """Extract all troop battle event pages (troop pages trigger independently)."""
         if not isinstance(data, list):
             return
 
@@ -244,11 +262,20 @@ class StructuredJsonExtractor:
             pages = troop.get("pages")
             if not isinstance(pages, list):
                 continue
-            self._extract_pages_with_priority(pages, troop_index, entries, path_prefix=f"{troop_index}.pages")
+            for page_index, page in enumerate(pages):
+                if not isinstance(page, dict):
+                    continue
+                commands = page.get("list")
+                if not isinstance(commands, list):
+                    continue
+                self._extract_event_list(commands, f"{troop_index}.pages.{page_index}.list", entries)
 
     def _extract_event_list(self, commands: list[Any], list_path: str, entries: List[ExtractionEntry]) -> None:
         if self._reset_event_context is not None:
             self._reset_event_context()
+        in_code_block = False
+        has_face = False
+        has_picture_bust = False
         index = 0
         while index < len(commands):
             command = commands[index]
@@ -258,6 +285,30 @@ class StructuredJsonExtractor:
                 continue
 
             code = command.get("code")
+            if code == 101:
+                params = command.get("parameters", [])
+                has_face = bool(isinstance(params, list) and params and isinstance(params[0], str) and params[0].strip())
+            elif code == 231:
+                has_picture_bust = True
+            elif code == 235:
+                has_picture_bust = False
+
+            if code in (108, 408):
+                params = command.get("parameters", [])
+                if isinstance(params, list) and params and isinstance(params[0], str):
+                    text_lower = params[0].strip().lower()
+                    if text_lower.startswith("<") and ">" in text_lower:
+                        tag_content = text_lower.split(">", 1)[0]
+                        if any(k in tag_content for k in ("eval", "code", "script", "setup", "action", "js ")):
+                            in_code_block = not text_lower.startswith("</")
+                    if in_code_block:
+                        index += 1
+                        continue
+                if self._legacy_event_extractor is not None:
+                    self._legacy_event_extractor(command, command_path, entries)
+                index += 1
+                continue
+
             if code == 355 and self._legacy_script_extractor is not None:
                 merged_commands = [command]
                 next_index = index + 1
@@ -284,7 +335,7 @@ class StructuredJsonExtractor:
                 index = next_index
                 continue
 
-            if code in (356, 108, 408) and self._legacy_event_extractor is not None:
+            if code == 356 and self._legacy_event_extractor is not None:
                 self._legacy_event_extractor(command, command_path, entries)
                 index += 1
                 continue
@@ -295,7 +346,13 @@ class StructuredJsonExtractor:
 
             rule = get_event_command_rule(code) if isinstance(code, int) else None
             if rule is not None:
-                self._extract_event_command_fields(command, command_path, rule, entries)
+                self._extract_event_command_fields(
+                    command,
+                    command_path,
+                    rule,
+                    entries,
+                    has_picture=(code == 401 and (has_face or has_picture_bust)),
+                )
 
             index += 1
 
@@ -305,6 +362,8 @@ class StructuredJsonExtractor:
         command_path: str,
         rule: EventCommandRule,
         entries: List[ExtractionEntry],
+        *,
+        has_picture: bool = False,
     ) -> None:
         parameters = command.get("parameters")
         if not isinstance(parameters, list):
@@ -315,13 +374,7 @@ class StructuredJsonExtractor:
                 continue
             if not self._is_safe_to_translate(value, rule.is_dialogue):
                 continue
-            if self._is_known_asset_identifier and self._is_known_asset_identifier(value):
-                logger.debug(
-                    "Structured extractor skipped asset-matching event command value %r at %s",
-                    value, command_path,
-                )
-                continue
-            
+
             # Derive context from parent path segments (e.g., events.1)
             path_parts = command_path.split('.')
             context = ""
@@ -332,10 +385,138 @@ class StructuredJsonExtractor:
                 # Fallback to root index (CommonEvents style)
                 context = self._current_context_map.get(path_parts[0], "")
             if not context:
-                 context = self._current_context_map.get("ROOT", "")
+                context = self._current_context_map.get("ROOT", "")
 
-            final_tag = f"{rule.tag} | {context}" if context else rule.tag
+            base_tag = rule.tag
+            if command.get("code") == 401:
+                has_plugin_tag = any(
+                    tok in value for tok in ("\\f[", "\\face[", "\\n<", "\\P[", "\\face_id", "\\face_name")
+                )
+                if has_picture or has_plugin_tag:
+                    base_tag = f"{base_tag}/hasPicture"
+
+            final_tag = f"{base_tag} | {context}" if context else base_tag
             entries.append((f"{command_path}.{'.'.join(target_path)}", value, final_tag))
+
+    def is_allowed_structured_path(
+        self,
+        file_path: str,
+        data: Any,
+        path: str,
+        *,
+        translate_notes: bool = False,
+    ) -> bool:
+        """Return True when *path* points to an allowed structural slot in *data*."""
+        if not path or not self.supports_file(file_path):
+            return False
+
+        # Note-tag paths
+        for marker in (".@NOTETAG_", ".@NOTEBLOCK_", ".@NOTEINLINE_"):
+            if marker in path:
+                if not translate_notes:
+                    return False
+                base_path = path.split(marker, 1)[0]
+                if base_path.rsplit(".", 1)[-1] != "note":
+                    return False
+                return isinstance(self._resolve_concrete_path(data, base_path), str)
+
+        # FieldRule paths (DB & Map displayName)
+        tokens = tuple(path.split("."))
+        for rule in get_field_rules_for_file(file_path):
+            if self._matches_selector(tokens, rule.selector):
+                return isinstance(self._resolve_concrete_path(data, path), str)
+
+        # Event command paths
+        return self._matches_event_command_path(file_path, data, path)
+
+    def _matches_selector(self, tokens: tuple[str, ...], selector: Sequence[str | int]) -> bool:
+        if len(tokens) != len(selector):
+            return False
+        for tok, sel in zip(tokens, selector):
+            if sel == "*":
+                continue
+            if isinstance(sel, int):
+                if tok != str(sel):
+                    return False
+            elif tok != self._escape_path_key(str(sel)):
+                return False
+        return True
+
+    def _resolve_concrete_path(self, node: Any, path: str) -> Any:
+        current = node
+        for part in path.split("."):
+            if isinstance(current, list):
+                if not part.isdigit():
+                    return None
+                idx = int(part)
+                if idx < 0 or idx >= len(current):
+                    return None
+                current = current[idx]
+            elif isinstance(current, dict):
+                if part in current:
+                    current = current[part]
+                else:
+                    return None
+            else:
+                return None
+        return current
+
+    def _matches_event_command_path(self, file_path: str, data: Any, path: str) -> bool:
+        basename = os.path.basename(file_path).lower()
+        parts = path.split(".")
+        cmd_prefix: str | None = None
+        rest_parts: list[str] = []
+
+        if basename == "commonevents.json":
+            # <idx>.list.<cmd_idx>.<rest>
+            if len(parts) >= 4 and parts[0].isdigit() and parts[1] == "list" and parts[2].isdigit():
+                cmd_prefix = ".".join(parts[:3])
+                rest_parts = parts[3:]
+        elif basename == "troops.json":
+            # <troop_idx>.pages.<page_idx>.list.<cmd_idx>.<rest>
+            if len(parts) >= 6 and parts[0].isdigit() and parts[1] == "pages" and parts[2].isdigit() and parts[3] == "list" and parts[4].isdigit():
+                cmd_prefix = ".".join(parts[:5])
+                rest_parts = parts[5:]
+        elif basename.startswith("map") and basename.endswith(".json"):
+            if isinstance(data, list):
+                if len(parts) >= 2 and parts[0].isdigit():
+                    cmd_prefix = parts[0]
+                    rest_parts = parts[1:]
+            elif len(parts) >= 6 and parts[0] == "events" and parts[1].isdigit() and parts[2] == "pages" and parts[3].isdigit() and parts[4] == "list" and parts[5].isdigit():
+                cmd_prefix = ".".join(parts[:6])
+                rest_parts = parts[6:]
+
+        if not cmd_prefix or not rest_parts:
+            return False
+
+        cmd = self._resolve_concrete_path(data, cmd_prefix)
+        if not isinstance(cmd, dict):
+            return False
+        code = cmd.get("code")
+        if not isinstance(code, int):
+            return False
+
+        rest = ".".join(rest_parts)
+        if code == 355 and (rest.startswith("parameters.0.@JS") or rest.startswith("@SCRIPTMERGE")):
+            return True
+        if code == 122 and rest.startswith("parameters.4.@JS"):
+            return True
+        if code == 356 and rest.startswith("parameters.0.@MVCMD"):
+            return True
+        if code in (357, 657) and len(rest_parts) >= 2 and rest_parts[0] == "parameters" and rest_parts[1].isdigit():
+            return True
+        if code in (108, 408) and rest == "parameters.0":
+            return True
+        if code == 402 and rest == "parameters.1":
+            return isinstance(self._resolve_concrete_path(cmd, rest), str)
+
+        rule = get_event_command_rule(code)
+        if rule is None:
+            return False
+        expected_selector = ("parameters",) + rule.parameter_path
+        if not self._matches_selector(tuple(rest_parts), expected_selector):
+            return False
+        return isinstance(self._resolve_concrete_path(cmd, rest), str)
 
     def _resolve_parameter_targets(
         self,

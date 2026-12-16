@@ -12,10 +12,10 @@ import json
 import logging
 import random
 import re
-import time
 from abc import abstractmethod
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from src.core.ai_prompts import build_translation_prompt
 from src.core.constants import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_REQUEST_DELAY_MS,
@@ -24,17 +24,10 @@ from src.core.constants import (
     TRANSLATOR_MAX_SLICE_CHARS,
     USER_AGENTS,
 )
-from src.core.exceptions import (
-    NetworkConnectionError,
-    QuotaExceededError,
-    RateLimitError,
-)
 from src.core.llm_repair import parse_llm_array
 from src.core.syntax_guard_rpgm import (
-    inject_missing_placeholders,
     protect_rpgm_syntax,
     restore_rpgm_syntax,
-    validate_translation_integrity,
 )
 from src.core.text_segmenter import clean_text as segmenter_clean, reassemble as segmenter_reassemble
 from .base import BaseTranslator, TranslationEngine, TranslationRequest, TranslationResult
@@ -45,6 +38,28 @@ except ImportError:
     _APP_VERSION = "1.0.0"
 
 logger = logging.getLogger("LLMServices")
+
+
+def _request_text(req: Any) -> str:
+    return req.get("text", "") if isinstance(req, dict) else getattr(req, "text", "")
+
+
+def chunk_requests(requests: Sequence[Any], max_items: int, max_bytes: int) -> List[List[Any]]:
+    """Split *requests* into chunks bounded by item count and UTF-8 payload size."""
+    chunks: List[List[Any]] = []
+    current: List[Any] = []
+    size = 0
+    for req in requests:
+        weight = len(_request_text(req).encode("utf-8")) * 2 + 64  # headroom for tags/escaping
+        if current and (len(current) >= max_items or size + weight > max_bytes):
+            chunks.append(current)
+            current, size = [], 0
+        current.append(req)
+        size += weight
+    if current:
+        chunks.append(current)
+    return chunks
+
 
 
 
@@ -67,6 +82,7 @@ class SegmentBatchTranslator(BaseTranslator):
         self.max_slice_chars = max_slice_chars or TRANSLATOR_MAX_SLICE_CHARS
         self.request_delay_ms = max(0, request_delay_ms)
         self.max_retries = max(1, max_retries)
+        self.last_error: str = ""  # most recent server/transport failure, shown in review reports
 
     @abstractmethod
     async def _translate_clean_texts(
@@ -117,6 +133,8 @@ class SegmentBatchTranslator(BaseTranslator):
                     return indiv_res
                 break
 
+            if all(c_out is None for c_out in translated_clean):
+                break  # transport/auth failure: the request already retried internally
             is_identity = all(
                 not (c_out and c_in.strip().lower() != c_out.strip().lower())
                 for c_in, c_out in zip(clean_batch, translated_clean)
@@ -150,9 +168,54 @@ class SegmentBatchTranslator(BaseTranslator):
                     source_lang=src,
                     target_lang=tgt,
                     success=success,
-                    error=None if success else "Translation server returned no valid text; check server logs and model selection",
+                    error=None if success else (
+                        self.last_error
+                        or "Translation server returned no valid text; check server logs and model selection"
+                    ),
                     metadata=req.get("metadata", {}),
                 )
+
+    def _split_chunks(self, needs_indices: List[int], cleaned_info: List[Tuple[str, str, Any]]) -> List[List[int]]:
+        """Group indices into chunks bounded by ``batch_size`` items and ``_max_chars`` characters."""
+        chunks: List[List[int]] = []
+        current: List[int] = []
+        chars = 0
+        limit = max(1, self.batch_size)
+        for idx in needs_indices:
+            size = len(cleaned_info[idx][1])
+            if current and (len(current) >= limit or chars + size > self._max_chars):
+                chunks.append(current)
+                current, chars = [], 0
+            current.append(idx)
+            chars += size
+        if current:
+            chunks.append(current)
+        return chunks
+
+    async def _translate_in_chunks(
+        self,
+        needs_indices: List[int],
+        cleaned_info: List[Tuple[str, str, Any]],
+        unique_map: Dict[str, List[int]],
+        requests: List[Dict[str, Any]],
+        src: str,
+        tgt: str,
+        results: List[Optional[TranslationResult]],
+        progress_callback: Optional[Any],
+    ) -> None:
+        """Send bounded chunks concurrently so ``batch_size``/``concurrency`` settings take effect."""
+        semaphore = asyncio.Semaphore(max(1, self.concurrency))
+
+        async def run(chunk: List[int]) -> None:
+            async with semaphore:
+                clean_batch = [cleaned_info[i][1] for i in chunk]
+                translated = await self._translate_with_retry_and_fallback(clean_batch, src, tgt)
+            self._populate_translated_results(chunk, cleaned_info, translated, unique_map, requests, src, tgt, results)
+            BaseTranslator.notify_progress(
+                progress_callback, sum(len(unique_map[cleaned_info[i][0]]) for i in chunk)
+            )
+
+        await asyncio.gather(*(run(chunk) for chunk in self._split_chunks(needs_indices, cleaned_info)))
 
     async def translate_batch(
         self,
@@ -174,6 +237,15 @@ class SegmentBatchTranslator(BaseTranslator):
         ]
 
         results: List[Optional[TranslationResult]] = [None] * len(requests)
+        self._dynamic_context = next(
+            (
+                ctx for ctx in (
+                    (req.get("metadata") or {}).get("dynamic_context") if isinstance(req, dict) else None
+                    for req in requests
+                ) if isinstance(ctx, dict) and ctx
+            ),
+            None,
+        )
         unique_map: Dict[str, List[int]] = {}
         for i, req in enumerate(requests):
             unique_map.setdefault(req.get("text", ""), []).append(i)
@@ -199,16 +271,26 @@ class SegmentBatchTranslator(BaseTranslator):
             tgt = req0.get("target_lang") or meta0.get("target_lang") or "en"
 
             try:
-                translated_clean = await self._translate_with_retry_and_fallback(clean_batch, src, tgt)
-                self._populate_translated_results(
-                    needs_indices, cleaned_info, translated_clean, unique_map, requests, src, tgt, results
-                )
+                if live_progress:
+                    # Hy-MT2 chunks and parallelises internally and reports live progress.
+                    translated_clean = await self._translate_with_retry_and_fallback(clean_batch, src, tgt)
+                    self._populate_translated_results(
+                        needs_indices, cleaned_info, translated_clean, unique_map, requests, src, tgt, results
+                    )
+                else:
+                    await self._translate_in_chunks(
+                        needs_indices, cleaned_info, unique_map, requests, src, tgt, results, progress_callback
+                    )
             finally:
                 if live_progress:
                     self._group_progress_callback = None
 
         if not live_progress:
-            BaseTranslator.notify_progress(progress_callback, len(results))
+            code_only = sum(
+                len(unique_map[orig]) for orig, clean, _ in cleaned_info if not clean.strip()
+            )
+            if code_only:
+                BaseTranslator.notify_progress(progress_callback, code_only)
 
         return [r for r in results if r is not None]
 
@@ -240,6 +322,11 @@ class OpenAICompatibleTranslator(SegmentBatchTranslator):
         self.model = model
         self.base_url = base_url
         self.endpoint = base_url.rstrip("/") + "/chat/completions"
+        self._provider_body_rejected = False
+
+    def _provider_extra_body(self) -> Optional[Dict[str, Any]]:
+        """Provider-specific request fields; subclasses override. Dropped for good after a 400."""
+        return None
 
     @staticmethod
     def _parse_translations(content: Optional[str]) -> Optional[List[str]]:
@@ -274,12 +361,27 @@ class OpenAICompatibleTranslator(SegmentBatchTranslator):
 
         return [str(item) for item in parsed]
 
-    def _build_system_prompt(self, target_lang: str) -> str:
-        return (
-            f"You are an expert game localizer. Translate each input string into {target_lang}. "
-            "Return strictly a JSON array with the exact same number of items in identical order. "
-            "Preserve all special format tokens and delimiters."
+    MAX_CONTEXT_TERMS = 40
+
+    def _build_system_prompt(self, target_lang: str, clean_texts: Optional[List[str]] = None) -> str:
+        # Codes are already split off structurally (text_segmenter), so only text reaches the model.
+        return build_translation_prompt(
+            "the original language",
+            target_lang,
+            "array",
+            xml_placeholders=None,
+            glossary_terms=self._relevant_context_terms(clean_texts or []),
         )
+
+    def _relevant_context_terms(self, texts: List[str]) -> List[Tuple[str, str]]:
+        """Pick Phase-1 name translations that occur in *texts* (longest first, capped)."""
+        context = getattr(self, "_dynamic_context", None)
+        if not context or not texts:
+            return []
+        haystack = "\n".join(texts)
+        hits = [(src, dst) for src, dst in context.items() if src and src in haystack]
+        hits.sort(key=lambda pair: len(pair[0]), reverse=True)
+        return hits[: self.MAX_CONTEXT_TERMS]
 
     async def _translate_clean_texts(
         self,
@@ -290,7 +392,7 @@ class OpenAICompatibleTranslator(SegmentBatchTranslator):
         if not clean_texts:
             return []
 
-        system_prompt = self._build_system_prompt(target_lang)
+        system_prompt = self._build_system_prompt(target_lang, clean_texts)
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -303,6 +405,9 @@ class OpenAICompatibleTranslator(SegmentBatchTranslator):
             ],
             "temperature": 0.2,
         }
+        provider_body = self._provider_extra_body()
+        if provider_body and not self._provider_body_rejected:
+            payload.update(provider_body)
 
         for attempt in range(1, self.max_retries + 1):
             try:
@@ -321,9 +426,32 @@ class OpenAICompatibleTranslator(SegmentBatchTranslator):
                             parsed = self._parse_translations(content)
                             if parsed is not None:
                                 return parsed
-                    elif resp.status in (429, 500, 502, 503):
-                        await asyncio.sleep((2 ** (attempt - 1)) * 0.5 + random.uniform(0.1, 0.3))
-            except Exception:
+                        self.last_error = "Model reply could not be parsed as a JSON array of translations"
+                    elif resp.status == 400 and provider_body and not self._provider_body_rejected:
+                        # The provider's own fields (e.g. OpenRouter "reasoning") are refused by this
+                        # model: remember it and repeat the request without them.
+                        self._provider_body_rejected = True
+                        for key in provider_body:
+                            payload.pop(key, None)
+                        logger.warning("Server rejected the provider request fields (400); retrying without them.")
+                        continue
+                    elif resp.status in (400, 401, 403, 404):
+                        # Retrying cannot fix a bad key, model name or URL; report it immediately.
+                        detail = (await resp.text())[:160].strip()
+                        hint = {
+                            401: "invalid or missing API key",
+                            403: "access denied",
+                            404: "endpoint or model not found",
+                        }.get(resp.status, "request rejected")
+                        self.last_error = f"HTTP {resp.status} ({hint}): {detail}"
+                        logger.error("LLM request failed: %s", self.last_error)
+                        break
+                    else:
+                        self.last_error = f"HTTP {resp.status} from translation server"
+                        if resp.status in (429, 500, 502, 503):
+                            await asyncio.sleep((2 ** (attempt - 1)) * 0.5 + random.uniform(0.1, 0.3))
+            except Exception as exc:
+                self.last_error = f"Request failed: {type(exc).__name__}: {exc}"
                 await asyncio.sleep(0.3)
 
         return [None] * len(clean_texts)
@@ -340,6 +468,39 @@ class DeepSeekTranslator(OpenAICompatibleTranslator):
         **kwargs: Any,
     ) -> None:
         super().__init__(api_key=api_key, model=model, base_url=base_url, **kwargs)
+
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_DEFAULT_MODEL = "deepseek/deepseek-chat"
+
+
+class OpenRouterTranslator(OpenAICompatibleTranslator):
+    """OpenRouter preset: OpenAI-compatible client with OpenRouter's endpoint fixed.
+
+    The user supplies an API key and, optionally, a model id (``vendor/model``).
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "",
+        base_url: str = OPENROUTER_BASE_URL,
+        **kwargs: Any,
+    ) -> None:
+        model = (model or "").strip()
+        if "/" not in model:
+            if model:
+                logger.info("Model '%s' is not an OpenRouter id (vendor/model); using %s.", model, OPENROUTER_DEFAULT_MODEL)
+            model = OPENROUTER_DEFAULT_MODEL
+        super().__init__(api_key=api_key, model=model, base_url=base_url or OPENROUTER_BASE_URL, **kwargs)
+
+    def _provider_extra_body(self) -> Optional[Dict[str, Any]]:
+        """Reasoning is on by default for many models; translation does not need it.
+
+        It costs time and money and its tokens count against max_tokens. A model that cannot
+        turn it off answers 400 and the request is repeated without this field.
+        """
+        return {"reasoning": {"effort": "none"}}
 
 
 class LocalLLMTranslator(OpenAICompatibleTranslator):
@@ -740,7 +901,7 @@ class DeepLTranslator(BaseTranslator):
         )
         text = re.sub(r'\\\s*([Nn][Cc]?)\s*<\s*([^>]+?)\s*>', r'\\\1<\2>', text)
         text = re.sub(r'\\\s*([{}<>.!gG$|\^;])', r'\\\1', text)
-        text = re.sub(r'<\s*/?\s*([a-zA-Z][a-zA-Z0-9_\s:-]*?)\s*>', r'<\1>', text)
+        text = re.sub(r'<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9_\s:-]*?)\s*>', r'<\1\2>', text)
         return text
 
     async def translate_single(self, request: TranslationRequest | Dict[str, Any]) -> TranslationResult:
@@ -750,7 +911,36 @@ class DeepLTranslator(BaseTranslator):
             engine=TranslationEngine.DEEPL, success=False, error="Empty batch response",
         )
 
+    MAX_TEXTS_PER_REQUEST = 50
+    MAX_REQUEST_BYTES = 100 * 1024  # DeepL rejects bodies above 128 KiB
+
     async def translate_batch(
+        self,
+        requests: Sequence[TranslationRequest | Dict[str, Any]],
+        progress_callback: Optional[Any] = None,
+    ) -> List[TranslationResult]:
+        """Send requests in chunks that respect DeepL's 50-text / 128 KiB limits."""
+        if not requests:
+            return []
+        chunks = chunk_requests(requests, self.MAX_TEXTS_PER_REQUEST, self.MAX_REQUEST_BYTES)
+        semaphore = asyncio.Semaphore(4)
+
+        async def run(chunk: List[Any]) -> List[TranslationResult]:
+            async with semaphore:
+                return await self._translate_chunk(chunk, progress_callback)
+
+        parts = await asyncio.gather(*(run(chunk) for chunk in chunks))
+        return [res for part in parts for res in part]
+
+    @staticmethod
+    def _escape_xml(text: str) -> str:
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    @staticmethod
+    def _unescape_xml(text: str) -> str:
+        return text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&")
+
+    async def _translate_chunk(
         self,
         requests: Sequence[TranslationRequest | Dict[str, Any]],
         progress_callback: Optional[Any] = None,
@@ -809,7 +999,7 @@ class DeepLTranslator(BaseTranslator):
 
         for st in source_texts:
             p_text, p_holders = protect_rpgm_syntax(st)
-            temp_text = p_text
+            temp_text = self._escape_xml(p_text)
             for idx, ph in enumerate(p_holders.keys()):
                 xml_tag = f'<x i="{idx}"/>'
                 temp_text = temp_text.replace(ph, xml_tag)
@@ -878,6 +1068,7 @@ class DeepLTranslator(BaseTranslator):
                             for j, ph in enumerate(all_placeholders[i].keys()):
                                 trans_val = trans_val.replace(f'<x i="{j}"/>', ph)
                                 trans_val = re.sub(rf'<x\s+i\s*=\s*"{j}"\s*/>', ph, trans_val, flags=re.IGNORECASE)
+                            trans_val = self._unescape_xml(trans_val)
 
                             final_text = restore_rpgm_syntax(trans_val, all_placeholders[i], orig_text)
                             final_text = self._clean_deepl_rpgm_codes(final_text)
@@ -988,7 +1179,28 @@ class LibreTranslateTranslator(BaseTranslator):
             engine=TranslationEngine.LIBRETRANSLATE, success=False, error="Batch failed",
         )
 
+    MAX_TEXTS_PER_REQUEST = 50
+    MAX_REQUEST_BYTES = 100 * 1024
+
     async def translate_batch(
+        self,
+        requests: Sequence[TranslationRequest | Dict[str, Any]],
+        progress_callback: Optional[Any] = None,
+    ) -> List[TranslationResult]:
+        """Send requests in bounded chunks so public instances do not reject oversized bodies."""
+        if not requests:
+            return []
+        chunks = chunk_requests(requests, self.MAX_TEXTS_PER_REQUEST, self.MAX_REQUEST_BYTES)
+        semaphore = asyncio.Semaphore(2)
+
+        async def run(chunk: List[Any]) -> List[TranslationResult]:
+            async with semaphore:
+                return await self._translate_chunk(chunk, progress_callback)
+
+        parts = await asyncio.gather(*(run(chunk) for chunk in chunks))
+        return [res for part in parts for res in part]
+
+    async def _translate_chunk(
         self,
         requests: Sequence[TranslationRequest | Dict[str, Any]],
         progress_callback: Optional[Any] = None,

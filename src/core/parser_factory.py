@@ -8,6 +8,8 @@ from typing import Any, Optional
 from .parsers.hendrix_csv_parser import HendrixLocalizationCsvParser, HENDRIX_CSV_FILENAME
 from .parsers.json_parser import JsonParser
 from .parsers.plain_text_parser import CreditsTextParser, SUPPORTED_TEXT_FILENAMES
+from .parsers.remtairy_js_ui_parser import RemtairyTextManagerUiParser, is_remtairy_text_manager_file
+from .parsers.remtairy_loc_parser import RemtairyLocParser, is_remtairy_loc_file
 from .parsers.ruby_parser import RubyParser
 from .parsers.ts_adv_scenario_parser import TsAdvScenarioParser, TS_SCENARIO_EXTENSION
 from .parsers.wolf_parser import WolfParser
@@ -42,10 +44,28 @@ def get_parser(file_path: str, settings: Optional[dict[str, Any]] = None) -> Opt
             regex_blacklist=settings.get('regex_blacklist', [])
         )
     
+    if ext == ".json" and is_remtairy_loc_file(file_path):
+        return RemtairyLocParser(
+            active_language=settings.get('remtairy_language'),
+            source_lang=settings.get('source_lang', 'auto'),
+            regex_blacklist=settings.get('regex_blacklist', []),
+        )
+
+    if ext == ".js" and is_remtairy_text_manager_file(file_path):
+        return RemtairyTextManagerUiParser(
+            active_language=settings.get('remtairy_language'),
+            source_lang=settings.get('source_lang', 'auto'),
+            regex_blacklist=settings.get('regex_blacklist', []),
+        )
+
     if ext in [".json", ".js"]:
         return JsonParser(
             translate_notes=settings.get('translate_notes', False),
             translate_comments=settings.get('translate_comments', False),
+            source_lang=settings.get('source_lang', 'auto'),
+            target_lang=settings.get('target_lang'),
+            extra_locale_dirs=settings.get('external_locale_dirs'),
+            preserve_system_locale=bool(settings.get('preserve_system_locale', False)),
             regex_blacklist=settings.get('regex_blacklist', [])
         )
     elif ext == ".txt":

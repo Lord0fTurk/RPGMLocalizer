@@ -30,7 +30,14 @@ from .translators.services import HyMT2Translator
 from .parser_factory import get_parser
 from .parsers.js_ast_extractor import JavaScriptAstAuditExtractor
 from .parsers.hendrix_csv_parser import HENDRIX_CSV_FILENAME
+from .parsers.localization_surfaces import (
+    discover_external_localization_surfaces,
+    is_external_locale_file,
+    looks_like_json_document,
+)
 from .parsers.plain_text_parser import SUPPORTED_TEXT_FILENAMES
+from .parsers.remtairy_js_ui_parser import remtairy_text_manager_filename
+from .parsers.remtairy_loc_parser import is_remtairy_loc_file, resolve_remtairy_language
 from .parsers.ts_adv_scenario_parser import TS_SCENARIO_EXTENSION
 from .glossary import Glossary
 from .cache import TranslationCache, get_cache
@@ -38,10 +45,12 @@ from src.utils.app_paths import get_cache_dir, get_project_id
 from .export_import import TranslationExporter, TranslationImporter
 from src.utils.backup import BackupManager, get_backup_manager
 from .validation import Validator
-from .translation_quality import translation_issues
+from .translation_quality import quality_issue_key, read_quality_issues, translation_issues
 from .enums import PipelineStage
-from src.utils.file_ops import safe_write
+from src.utils.file_ops import read_text_file, safe_write
+from src.utils.i18n import tr
 from .text_merger import TextMerger
+from .text_segmenter import SegmentType, segment_text
 from .constants import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_CONCURRENCY,
@@ -51,7 +60,40 @@ from .constants import (
     DEFAULT_USE_MULTI_ENDPOINT,
     DEFAULT_ENABLE_LINGVA_FALLBACK
 )
-from .engine_profiler import EngineProfiler, ProjectProfile
+from .engine_profiler import EngineProfiler, ProjectProfile, RpgMakerEngine
+from .patcher import OverlayFileEntry, PatchManager, load_manifest, resolve_mv_mz_web_root
+from .patcher.patch_manifest import compute_file_sha256
+
+def _looks_untranslated(original: str, candidate: str, tag: str, source: str, target: str) -> bool:
+    """Flag unchanged dialogue as a warning, allowing names and short UI labels."""
+    if source == target or not tag.startswith(("message_dialogue", "scroll_text")):
+        return False
+    if original.strip() != candidate.strip():
+        return False
+    visible = " ".join(segment.content for segment in segment_text(original) if segment.type == SegmentType.TEXT)
+    return len(re.findall(r"[^\W\d_]+", visible)) > 1 or len(re.findall(r"[ぁ-ヿ一-鿿가-힣]", visible)) >= 4
+
+
+# The settings UI ships 50/38; older builds used 54/44. A slider still sitting on one of
+# these values counts as "untouched" and is replaced by the resolution/font-aware estimate.
+DEFAULT_WRAP_STANDARD = 50
+DEFAULT_WRAP_PORTRAIT = 38
+UNTOUCHED_WRAP_STANDARD = (50, 54)
+UNTOUCHED_WRAP_PORTRAIT = (38, 44)
+
+_COMMAND_PARAM0_PATH_RE = re.compile(r"^(?P<prefix>.+\.list)\.(?P<idx>\d+)\.parameters\.0$")
+
+
+def _is_continuation_dialogue_path(path: str, tag_lookup: dict[str, str]) -> bool:
+    """Return True when *path* follows an earlier Show Text (`401`) command in the same list."""
+    match = _COMMAND_PARAM0_PATH_RE.match(path)
+    if not match:
+        return False
+    idx = int(match.group("idx"))
+    if idx <= 0:
+        return False
+    prev_path = f"{match.group('prefix')}.{idx - 1}.parameters.0"
+    return tag_lookup.get(prev_path, "").startswith("message_dialogue")
 
 
 _JS_EXTRACTION_LOCK = threading.Lock()
@@ -70,11 +112,16 @@ class TranslationPipeline(QObject):
         ".backup.json",
         ".bak.json",
     )
+    TRANSLATE_WINDOW_SIZE = 200  # requests per translator call; bounds work lost on Stop
+    # Errors that no retry can fix (see AsyncBaseAITranslator._describe_api_error).
+    FATAL_AI_ERRORS = ("HTTP 401", "No credit left")
     HENDRIX_PLUGIN_NAME = "Hendrix_Localization"
     TS_DECODE_PLUGIN_NAME = "TS_Decode"
     CUSTOM_SURFACE_KEYS = {
         "hendrix_csv": "Hendrix Localization CSV",
         "ts_adv_scenarios": "TS_ADV scenarios",
+        "remtairy_loc": "Remtairy loc JSON",
+        "external_locales": "External locale JSON",
     }
     
     # Signals for UI updates
@@ -124,6 +171,10 @@ class TranslationPipeline(QObject):
         # Store parsed data for deferred backup (avoid re-parsing)
         self._parsed_data_cache: dict[str, Any] = {}
         self.quality_issues: list[dict[str, str]] = []
+        self._defer_quality_report = False
+        self._pending_patch_font_path: str | None = None
+        self._pending_patch_font_family: str | None = None
+        self._cache_engine = self._normalize_cache_engine(self.settings.get("engine", "google"))
         
         # Initialize optional components based on settings
         self._init_components()
@@ -154,6 +205,16 @@ class TranslationPipeline(QObject):
             self.backup_manager = BackupManager(backup_dir)
             self.logger.info("Backup system enabled")
 
+    @staticmethod
+    def _normalize_cache_engine(engine: Any) -> str:
+        """Map engine aliases to one id so equivalent engines share cached translations."""
+        name = str(engine or "google").lower().strip()
+        if name in ("lingva", "google"):
+            return "google"
+        if name in ("ollama", "local", "lmstudio", "local_llm"):
+            return "local_llm"
+        return name
+
     def _cache_source_lang(self, source_lang: str) -> str:
         """Keep Hy-MT2 jobs with different model, glossary or style apart."""
         if not isinstance(self.translator, HyMT2Translator):
@@ -170,16 +231,26 @@ class TranslationPipeline(QObject):
         return source_lang + "#hy:" + hashlib.sha256(context).hexdigest()[:16]
 
     def _quality_report_path(self) -> str:
+        custom_cache = self.settings.get("cache_dir")
+        if custom_cache:
+            return os.path.join(os.fspath(custom_cache), "quality_review.json")
         if self.cache:
             return os.path.join(self.cache.cache_dir, "quality_review.json")
         project_id = get_project_id(self.settings.get("project_path", ""))
         return os.path.join(os.fspath(get_cache_dir(project_id=project_id, target_lang=self.settings.get("target_lang", "tr"))), "quality_review.json")
 
     def _save_quality_report(self) -> None:
+        if self._defer_quality_report:
+            return
         path = self._quality_report_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with safe_write(path, "w", encoding="utf-8") as file:
-            json.dump({"version": 1, "issues": self.quality_issues}, file, ensure_ascii=False, indent=2)
+            json.dump({
+                "version": 1,
+                "project_id": get_project_id(self.settings.get("project_path", "")),
+                "target_lang": self.settings.get("target_lang", "tr"),
+                "issues": self.quality_issues,
+            }, file, ensure_ascii=False, indent=2)
         if self.quality_issues:
             self.log_message.emit("warning", f"{len(self.quality_issues)} translations need review: {path}")
 
@@ -246,16 +317,29 @@ class TranslationPipeline(QObject):
             )
 
         # Font installation (pre-translation)
-        font_path = self.settings.get("font_path", "")
-        if font_path:
-            self._install_project_font(font_path, project_path)
-        elif self.settings.get("font_use_noto", False):
+        patch_web_root = self._resolve_patch_web_root(project_path)
+        self._pending_patch_font_path = None
+        self._pending_patch_font_family = None
+        resolved_font_path = self.settings.get("font_path", "")
+        review_only = self.settings.get("retry_review_only", False)
+        if review_only and patch_web_root:
+            manifest = load_manifest(patch_web_root)
+            if manifest is not None and manifest.target_lang != target_lang:
+                self.finished.emit(False, "The installed patch uses a different target language.")
+                return
+        if not review_only and not resolved_font_path and self.settings.get("font_use_noto", False):
             from src.core.font_manager import download_noto_sans
             noto = download_noto_sans(
                 progress_callback=lambda msg: self.log_message.emit("info", msg),
             )
             if noto:
-                self._install_project_font(str(noto), project_path)
+                resolved_font_path = str(noto)
+
+        if resolved_font_path and not review_only:
+            if patch_web_root:
+                self._stage_patch_font(resolved_font_path)
+            else:
+                self._install_project_font(resolved_font_path, project_path)
         
         # Collect files
         files = self._collect_files(data_dir)
@@ -317,7 +401,20 @@ class TranslationPipeline(QObject):
 
         self.log_message.emit("info", f"Found {len(files)} files to process")
 
-        # Parse all files
+        previous_issues: dict[tuple[str, str], dict[str, str]] = {}
+        wanted: dict[tuple[str, str], dict[str, str]] = {}
+        if review_only:
+            report_issues = read_quality_issues(
+                self._quality_report_path(), project_id=get_project_id(project_path), target_lang=target_lang
+            )
+            previous_issues = {quality_issue_key(issue): issue for issue in report_issues}
+            selection = self.settings.get("review_selection")
+            wanted = previous_issues if selection is None else {
+                key: previous_issues[key] for key in selection if key in previous_issues
+            }
+            wanted_files = {path for path, _ in wanted}
+            files = [path for path in files if os.path.normcase(os.path.normpath(path)) in wanted_files]
+
         self.stage_changed.emit(PipelineStage.PARSING.value, "Extracting text...")
         self.progress_updated.emit(0, len(files), f"Parsing files... 0/{len(files)}")
         all_entries, parsed_files, all_listed = self._extract_all_text(
@@ -327,28 +424,37 @@ class TranslationPipeline(QObject):
             ),
         )
         
-        if not all_entries and not all_listed:
+        if self.should_stop:
+            self.finished.emit(False, "Stopped by user")
+            return
+
+        if not review_only and not all_entries and not all_listed:
             self.finished.emit(True, "No text found to translate.")
             return
 
         total = len(all_entries)
         self.log_message.emit("info", f"Extracted {total} text entries ({len(all_listed)} listed for review)")
-        if self.settings.get("retry_review_only"):
-            try:
-                with open(self._quality_report_path(), "r", encoding="utf-8") as file:
-                    review_data = json.load(file)
-                wanted = {(item["file"], item["key"]) for item in review_data.get("issues", [])}
-            except (OSError, ValueError, KeyError, TypeError):
-                wanted = set()
-            all_entries = [entry for entry in all_entries if (entry[0], entry[1]) in wanted]
-            self.log_message.emit("info", f"Retrying {len(all_entries)} review entries")
+        ready_to_save: dict[tuple[str, str], str] = {}
+        if review_only:
+            selected_entries = []
+            for entry in all_entries:
+                path, key, original, _tag = entry
+                issue = wanted.get((os.path.normcase(path), key))
+                if not issue or issue["original"] != original:
+                    continue
+                selected_entries.append(entry)
+                if issue.get("kind") == "save" and not translation_issues(original, issue["candidate"]):
+                    ready_to_save[(path, key)] = issue["candidate"]
+            all_entries = selected_entries
+            total = len(all_entries)
             if not all_entries:
-                self.finished.emit(False, "No review entries found for retry.")
+                self.finished.emit(False, "No matching review entries. The source text may have changed.")
                 return
+            self.log_message.emit("info", f"Retrying {total} review entries")
         
         # Export option (if requested)
         export_path = self.settings.get('export_path')
-        if export_path:
+        if export_path and not review_only:
             is_distinct = self.settings.get('export_distinct', False)
             self._export_entries(all_entries, export_path, distinct=is_distinct, listed=all_listed)
             if self.settings.get('export_only', False):
@@ -360,15 +466,20 @@ class TranslationPipeline(QObject):
         
         # Check for import file
         import_path = self.settings.get('import_path')
-        if import_path and os.path.exists(import_path):
+        if not review_only and import_path and os.path.exists(import_path):
             self.importer.import_file(import_path)
             stats = self.importer.get_stats()
             self.log_message.emit("info", f"Imported {stats['imported']} translations (Global rules: {stats['global_rules']})")
         
         # Translate remaining entries
         self.stage_changed.emit(PipelineStage.TRANSLATING.value, f"Processing {total} entries...")
+        self._defer_quality_report = True
         try:
-            results_map = self._translate_entries(all_entries, source_lang, target_lang)
+            to_translate = [entry for entry in all_entries if entry[:2] not in ready_to_save]
+            results_map = (
+                self._translate_entries(to_translate, source_lang, target_lang) if to_translate else {}
+            )
+            results_map.update(ready_to_save)
 
             if self.should_stop:
                 self.finished.emit(False, "Stopped by user")
@@ -376,15 +487,47 @@ class TranslationPipeline(QObject):
 
             # Apply and Save
             self.stage_changed.emit(PipelineStage.SAVING.value, "Saving files...")
-            self._save_translations(parsed_files, results_map)
+            failed_files = self._save_translations(parsed_files, results_map)
+            if review_only:
+                for file, key, _original, _tag in all_entries:
+                    previous_issues.pop((os.path.normcase(file), key), None)
+            previous_issues.update((quality_issue_key(issue), issue) for issue in self.quality_issues)
+            for file, key, original, tag in all_entries:
+                candidate = results_map.get((file, key))
+                if candidate is None and not review_only:
+                    candidate = self.importer.get_translation(file, key, original)
+                issue_key = (os.path.normcase(file), key)
+                if not candidate:
+                    previous_issues.setdefault(issue_key, {
+                        "file": file, "key": key, "original": original, "candidate": "",
+                        "reason": "", "kind": "missing",
+                    })
+                elif file in failed_files:
+                    previous_issues[issue_key] = {
+                        "file": file, "key": key, "original": original, "candidate": candidate,
+                        "reason": failed_files[file], "kind": "save",
+                    }
+                elif _looks_untranslated(original, candidate, tag, source_lang, target_lang):
+                    previous_issues[issue_key] = {
+                        "file": file, "key": key, "original": original, "candidate": candidate,
+                        "reason": "", "kind": "unchanged",
+                    }
+            self.quality_issues = list(previous_issues.values())
         finally:
+            self._defer_quality_report = False
             if self.cache:
-                self.cache.save()
+                self.cache.save(compact=True)
                 stats = self.cache.get_stats()
                 self.log_message.emit("info", f"Cache stats: {stats['hits']} hits, {stats['misses']} misses ({stats['hit_rate']})")
 
-        self.stage_changed.emit(PipelineStage.COMPLETED.value, "Done!")
-        self.finished.emit(True, f"Translation completed! Processed {total} entries.")
+        self._save_quality_report()
+        if self.should_stop:
+            self.finished.emit(False, "Stopped by user")
+        elif failed_files:
+            self.finished.emit(False, f"{len(failed_files)} file(s) could not be saved. See the log and review list.")
+        else:
+            self.stage_changed.emit(PipelineStage.COMPLETED.value, "Done!")
+            self.finished.emit(True, f"Translation completed! Processed {total} entries.")
 
     def _find_child_case_insensitive(self, parent_dir: str, target_name: str, must_be_dir: bool) -> Optional[str]:
         """Find a direct child by name, tolerating case differences on case-sensitive filesystems."""
@@ -520,31 +663,21 @@ class TranslationPipeline(QObject):
             else:
                 self.log_message.emit("info", "Skipping js/plugins.js translation (disabled in settings)")
 
-            # Plugin JS UI literal extraction: Only scan plugin source files for safe UI strings
-            # when project has shop/quest/heavy UI signals (narrow activation).
-            # This is controlled by profile analysis to prevent false positives.
+        discovery = discover_external_localization_surfaces(project_root, plugin_js, self.settings)
+        self.settings.update(discovery.settings_updates)
+        for level, msg in discovery.logs:
+            self.log_message.emit(level, msg)
+
+        if plugin_js and os.path.exists(plugin_js):
+            # Plugin JS UI extraction runs after surface discovery so remtairy_language is known.
             self._maybe_collect_plugin_js_ui_files(project_root, files)
 
-        files.extend(self._collect_custom_translation_files(project_root, plugin_js))
-        
-        # DKTools Localization / Plugin locale files (locales/*.json)
-        # Check both project root and www folder for locales
-        locale_roots = [project_root, os.path.dirname(project_root)]
-
-        for root in locale_roots:
-            locales_dir = self._find_child_case_insensitive(root, "locales", must_be_dir=True)
-            if locales_dir and os.path.exists(locales_dir) and os.path.isdir(locales_dir):
-                with os.scandir(locales_dir) as entries:
-                    for entry in entries:
-                        # Only include JSON files from locales folder (skip .pak files)
-                        if not entry.is_file() or not entry.name.lower().endswith('.json'):
-                            continue
-                        if not self._looks_like_json_document(entry.path):
-                            self.logger.debug("Skipping non-JSON locale sidecar: %s", entry.name)
-                            continue
-                        files.append(entry.path)
-                        self.log_message.emit("info", f"Found locale file: {entry.name}")
-                break  # Only use the first found locales dir
+        seen_paths = {os.path.normcase(os.path.abspath(p)) for p in files}
+        for ext_path in discovery.files:
+            norm_ext = os.path.normcase(os.path.abspath(ext_path))
+            if norm_ext not in seen_paths:
+                seen_paths.add(norm_ext)
+                files.append(ext_path)
 
         files.extend(self._collect_safe_text_files(data_dir))
             
@@ -561,21 +694,7 @@ class TranslationPipeline(QObject):
 
     def _looks_like_json_document(self, file_path: str) -> bool:
         """Return True when a `.json` file appears to contain a JSON object/array."""
-        try:
-            with open(file_path, "rb") as handle:
-                while True:
-                    chunk = handle.read(256)
-                    if not chunk:
-                        return False
-                    if chunk.startswith(b"\xef\xbb\xbf"):
-                        chunk = chunk[3:]
-                    stripped = chunk.lstrip(b" \t\r\n\x00")
-                    if not stripped:
-                        continue
-                    return stripped.startswith((b"{", b"["))
-        except OSError as error:
-            self.logger.warning(f"Failed to inspect JSON candidate {file_path}: {error}")
-            return False
+        return looks_like_json_document(file_path)
 
     def _should_skip_data_file(self, filename: str) -> bool:
         """Return True for obvious backup/duplicate data JSON files."""
@@ -588,36 +707,9 @@ class TranslationPipeline(QObject):
 
     def _collect_custom_translation_files(self, project_root: str, plugin_js: Optional[str]) -> List[str]:
         """Collect supported non-standard translation surfaces discovered from plugins."""
-        custom_files: List[str] = []
-        if not plugin_js or not os.path.exists(plugin_js):
-            return custom_files
-
-        if self._has_active_plugin(plugin_js, self.HENDRIX_PLUGIN_NAME):
-            for root in (project_root, os.path.dirname(project_root)):
-                csv_path = self._find_child_case_insensitive(root, HENDRIX_CSV_FILENAME, must_be_dir=False)
-                if not csv_path or not os.path.isfile(csv_path):
-                    continue
-                custom_files.append(csv_path)
-                self.log_message.emit("info", f"Detected Hendrix Localization CSV surface: {os.path.basename(csv_path)}")
-                break
-
-        ts_plugin = self._get_active_plugin(plugin_js, self.TS_DECODE_PLUGIN_NAME)
-        if ts_plugin is not None:
-            scenario_root = self._find_child_case_insensitive(os.path.dirname(project_root), "scenario", must_be_dir=True)
-            if not scenario_root:
-                scenario_root = self._find_child_case_insensitive(project_root, "scenario", must_be_dir=True)
-            if scenario_root and os.path.isdir(scenario_root):
-                decode_key = self._read_ts_decode_key(ts_plugin)
-                self.settings["ts_decode_key"] = decode_key
-                with os.scandir(scenario_root) as entries:
-                    for entry in entries:
-                        if not entry.is_file() or not entry.name.lower().endswith(TS_SCENARIO_EXTENSION):
-                            continue
-                        custom_files.append(entry.path)
-                if any(path.lower().endswith(TS_SCENARIO_EXTENSION) for path in custom_files):
-                    self.log_message.emit("info", f"Detected TS_ADV scenario surface: {os.path.basename(scenario_root)}")
-
-        return custom_files
+        discovery = discover_external_localization_surfaces(project_root, plugin_js, self.settings)
+        self.settings.update(discovery.settings_updates)
+        return discovery.files
 
     def _read_ts_decode_key(self, plugin_entry: Dict[str, Any]) -> int:
         """Read the TS_Decode XOR key from plugin parameters."""
@@ -672,6 +764,7 @@ class TranslationPipeline(QObject):
     def _custom_surface_counts(self, files: List[str]) -> Dict[str, int]:
         """Count known non-standard translation surfaces in the collected file list."""
         counts: Dict[str, int] = {}
+        extra_dirs = self.settings.get("external_locale_dirs")
         for file_path in files:
             basename = os.path.basename(file_path).lower()
             extension = os.path.splitext(file_path)[1].lower()
@@ -679,6 +772,10 @@ class TranslationPipeline(QObject):
                 counts["hendrix_csv"] = counts.get("hendrix_csv", 0) + 1
             elif extension == TS_SCENARIO_EXTENSION:
                 counts["ts_adv_scenarios"] = counts.get("ts_adv_scenarios", 0) + 1
+            elif is_remtairy_loc_file(file_path):
+                counts["remtairy_loc"] = counts.get("remtairy_loc", 0) + 1
+            elif is_external_locale_file(file_path, extra_dir_names=extra_dirs):
+                counts["external_locales"] = counts.get("external_locales", 0) + 1
         return counts
 
     def analyze_project_coverage(self, project_path: str) -> Dict[str, Any]:
@@ -713,44 +810,73 @@ class TranslationPipeline(QObject):
 
         return safe_files
 
-    def _maybe_collect_plugin_js_ui_files(self, project_root: str, files: List[str]) -> None:
-        """
-        Conditionally collect plugin JS files for safe sink UI extraction.
-        
-        Only activates when project has shop/quest/heavy UI signals to avoid
-        false positive extraction from generic plugins.
-        """
-        enable_ui_extraction = self.settings.get("plugin_js_ui_extraction", False)
-        
-        if not enable_ui_extraction:
-            return
-        
-        if self._project_profile:
-            should_activate = (
-                self._project_profile.has_shop_signals or
-                self._project_profile.has_quest_signals or
-                self._project_profile.is_ui_heavy
-            )
-            if not should_activate:
-                self.log_message.emit("debug", "Plugin JS UI extraction skipped: no shop/quest/UI-heavy signals")
-                return
-        
+    def _find_plugin_js_dir(self, project_root: str) -> Optional[str]:
+        """Return the `js/plugins` directory path if present under *project_root*."""
         js_dir = self._find_child_case_insensitive(project_root, "js", must_be_dir=True)
         if not js_dir:
             js_dir = self._find_child_case_insensitive(os.path.dirname(project_root), "js", must_be_dir=True)
         if not js_dir:
+            return None
+        plugin_js_dir = self._find_child_case_insensitive(js_dir, "plugins", must_be_dir=True)
+        return plugin_js_dir if plugin_js_dir and os.path.isdir(plugin_js_dir) else None
+
+    def _collect_remtairy_ui_js_files(self, plugin_js_dir: str, files: List[str], seen_paths: set[str]) -> None:
+        """Append Remtairy UI JS sources in patch mode for `ui_strings.json` extraction."""
+        tm_default = self._find_child_case_insensitive(plugin_js_dir, "RemtairyTextManager.js", must_be_dir=False)
+        rem_lang = self.settings.get("remtairy_language")
+        if not rem_lang and not tm_default:
             return
-        
-        plugin_js_dir = os.path.join(js_dir, "plugins")
-        if not os.path.isdir(plugin_js_dir):
+
+        resolved_lang = rem_lang or resolve_remtairy_language(self.settings.get("source_lang", "auto"), None)
+        target_names = (remtairy_text_manager_filename(resolved_lang), "RemtairyMisc.js")
+        for target_name in target_names:
+            found = self._find_child_case_insensitive(plugin_js_dir, target_name, must_be_dir=False)
+            if not found:
+                continue
+            norm = os.path.normcase(os.path.abspath(found))
+            if norm not in seen_paths:
+                seen_paths.add(norm)
+                files.append(found)
+                self.log_message.emit("info", f"Added Remtairy UI JS surface for runtime patch ({resolved_lang}): {os.path.basename(found)}")
+
+    def _maybe_collect_plugin_js_ui_files(self, project_root: str, files: List[str]) -> None:
+        """Conditionally collect plugin JS files for non-destructive runtime UI extraction."""
+        enable_ui_extraction = self.settings.get("plugin_js_ui_extraction", True)
+        in_patch_mode = bool(self.settings.get("mv_mz_patch_mode", True))
+        if not enable_ui_extraction and not in_patch_mode:
             return
-        
+
+        plugin_js_dir = self._find_plugin_js_dir(project_root)
+        if not plugin_js_dir:
+            return
+
+        seen_paths = {os.path.normcase(os.path.abspath(p)) for p in files}
+        if in_patch_mode:
+            self._collect_remtairy_ui_js_files(plugin_js_dir, files, seen_paths)
+
+        if not enable_ui_extraction:
+            return
+
+        if self._project_profile:
+            should_activate = (
+                self._project_profile.has_shop_signals
+                or self._project_profile.has_quest_signals
+                or self._project_profile.is_ui_heavy
+            )
+            if not should_activate:
+                self.log_message.emit("debug", "Plugin JS UI extraction skipped: no shop/quest/UI-heavy signals")
+                return
+
         try:
             with os.scandir(plugin_js_dir) as entries:
                 for entry in entries:
                     if not entry.is_file() or not entry.name.lower().endswith('.js'):
                         continue
+                    norm = os.path.normcase(os.path.abspath(entry.path))
+                    if norm in seen_paths:
+                        continue
                     if self._is_safe_plugin_js_file(entry.name):
+                        seen_paths.add(norm)
                         files.append(entry.path)
                         self.log_message.emit("debug", f"Added plugin JS for UI extraction: {entry.name}")
         except OSError as error:
@@ -758,13 +884,26 @@ class TranslationPipeline(QObject):
 
     def _is_safe_plugin_js_file(self, filename: str) -> bool:
         """Check if plugin JS file should be scanned for safe UI strings."""
+        filename_lower = filename.lower()
+        excluded_exact = {
+            "rpgmlocalizer_patch.js",
+            "dktools.js",
+            "saba_tachie.js",
+            "yep_coreengine.js",
+            "yep_battleenginecore.js",
+            "yep_x_coreupdatesopt.js",
+        }
+        if filename_lower in excluded_exact or filename_lower.startswith("remtairytextmanager"):
+            return False
+
         safe_patterns = [
             r'shop', r'merchant', r'buy', r'sell', r'trade',
             r'quest', r'mission', r'objective', r'journal',
             r'ui_', r'uielement', r'menu',
         ]
-        import re
-        filename_lower = filename.lower()
+        if self.settings.get("mv_mz_patch_mode", True):
+            safe_patterns.extend([r'title', r'hud', r'status', r'tooltip'])
+
         for pattern in safe_patterns:
             if re.search(pattern, filename_lower):
                 return True
@@ -1054,9 +1193,79 @@ class TranslationPipeline(QObject):
             f"strategy={profile.suggested_batch_strategy}"
         ))
 
+    def _recalibrate_wordwrap_from_metrics(self, metrics: Any) -> None:
+        """Recalculate automatic word-wrap column limits from measured font metrics."""
+        from src.core.font_manager import calculate_wrap_limits
+
+        self.log_message.emit(
+            "info",
+            f"🔤 Font installed: {metrics.family_name} "
+            f"({metrics.avg_char_width_px} px/char @ 28px, weight={metrics.weight})",
+        )
+        if self._project_profile and self._project_profile.window_width > 0:
+            std, portrait = calculate_wrap_limits(
+                self._project_profile.window_width, metrics,
+            )
+            if self.settings.get("wordwrap_limit_standard", DEFAULT_WRAP_STANDARD) in UNTOUCHED_WRAP_STANDARD:
+                self.settings["wordwrap_limit_standard"] = std
+            if self.settings.get("wordwrap_limit_portrait", DEFAULT_WRAP_PORTRAIT) in UNTOUCHED_WRAP_PORTRAIT:
+                self.settings["wordwrap_limit_portrait"] = portrait
+            self.log_message.emit(
+                "info",
+                f"📏 Wrap limits recalibrated: {std} chars standard / {portrait} chars portrait",
+            )
+
+    def _stage_patch_font(self, font_path: str) -> None:
+        """Measure *font_path* and queue it for runtime patch bundling without modifying CSS."""
+        from src.core.font_manager import measure_font_metrics
+
+        if not os.path.isfile(font_path):
+            self.log_message.emit("warning", f"Font file not found for patch bundling: {font_path}")
+            return
+        self._pending_patch_font_path = font_path
+        metrics = measure_font_metrics(font_path)
+        if metrics is not None:
+            self._pending_patch_font_family = metrics.family_name
+            self._recalibrate_wordwrap_from_metrics(metrics)
+        self.log_message.emit(
+            "info",
+            f"Bundling font into runtime patch instead of gamefont.css: {os.path.basename(font_path)}",
+        )
+
+    def _resolve_patch_web_root(
+        self,
+        project_path: str | None = None,
+        candidate_files: Any = None,
+    ) -> str | None:
+        """Return MV/MZ web_root when non-destructive runtime patch mode applies."""
+        if not self.settings.get("mv_mz_patch_mode", True):
+            return None
+        if self._project_profile is not None:
+            if self._project_profile.engine_profile.engine not in (RpgMakerEngine.MV, RpgMakerEngine.MZ):
+                return None
+
+        explicit = project_path or self.settings.get("project_path")
+        if explicit:
+            resolved = resolve_mv_mz_web_root(explicit)
+            if resolved:
+                return resolved
+
+        if candidate_files:
+            for fp in candidate_files:
+                cur = os.path.dirname(os.path.abspath(fp))
+                for _ in range(4):
+                    resolved = resolve_mv_mz_web_root(cur)
+                    if resolved:
+                        return resolved
+                    parent = os.path.dirname(cur)
+                    if parent == cur:
+                        break
+                    cur = parent
+        return None
+
     def _install_project_font(self, font_path: str, project_path: str) -> None:
         """Install a replacement font into the project before translation."""
-        from src.core.font_manager import install_font_to_game, calculate_wrap_limits
+        from src.core.font_manager import install_font_to_game
 
         metrics = install_font_to_game(
             font_path,
@@ -1067,26 +1276,7 @@ class TranslationPipeline(QObject):
             self.log_message.emit("warning", f"Failed to install font: {font_path}")
             return
 
-        self.log_message.emit(
-            "info",
-            f"🔤 Font installed: {metrics.family_name} "
-            f"({metrics.avg_char_width_px} px/char @ 28px, weight={metrics.weight})",
-        )
-
-        # Recalculate word-wrap limits based on new font metrics
-        if self._project_profile and self._project_profile.window_width > 0:
-            std, portrait = calculate_wrap_limits(
-                self._project_profile.window_width, metrics,
-            )
-            # Only update if user hasn't manually set them
-            if self.settings.get("wordwrap_limit_standard", 54) == 54:
-                self.settings["wordwrap_limit_standard"] = std
-            if self.settings.get("wordwrap_limit_portrait", 44) == 44:
-                self.settings["wordwrap_limit_portrait"] = portrait
-            self.log_message.emit(
-                "info",
-                f"📏 Wrap limits recalibrated: {std} chars standard / {portrait} chars portrait",
-            )
+        self._recalibrate_wordwrap_from_metrics(metrics)
 
     def _write_coverage_report(self, coverage_report: Dict[str, Any], output_path: str) -> None:
         """Write a JSON coverage report to disk."""
@@ -1121,6 +1311,8 @@ class TranslationPipeline(QObject):
         if any(os.path.getsize(path) >= 4 * 1024 * 1024 for path in files):
             max_workers = min(max_workers, 2)
         
+        extraction_failures: list[str] = []
+
         def process_file(file_path):
             if self.should_stop:
                 return None
@@ -1161,6 +1353,8 @@ class TranslationPipeline(QObject):
             except Exception as e:
                 elapsed = time.monotonic() - t_extract
                 self.logger.error(f"[extract] failed: {filename} in {elapsed:.2f}s — {e}")
+                self.log_message.emit("warning", f"Could not parse {filename}: {e}")
+                extraction_failures.append(f"{filename} ({e})")
                 return None
 
         self.log_message.emit("info", f"Starting parallel extraction with {max_workers} workers...")
@@ -1182,7 +1376,7 @@ class TranslationPipeline(QObject):
                 try:
                     progress_callback(
                         completed_count, total_files,
-                        f"Ayrıştırılıyor: {os.path.basename(path)} ({completed_count}/{total_files})",
+                        f"Parsing: {os.path.basename(path)} ({completed_count}/{total_files})",
                     )
                 except Exception:
                     pass
@@ -1226,6 +1420,11 @@ class TranslationPipeline(QObject):
                 for path, text, tag in listed:
                     all_listed.append((norm_path, path, text, tag))
         
+        if extraction_failures:
+            shown = ", ".join(extraction_failures[:8]) + (" ..." if len(extraction_failures) > 8 else "")
+            self.log_message.emit(
+                "warning", f"{len(extraction_failures)} file(s) could not be parsed and were skipped: {shown}"
+            )
         self.log_message.emit("info", f"Extraction completed. Found {len(all_entries)} items ({len(all_listed)} listed) across {len(parsed_files)} files.")
         return all_entries, parsed_files, all_listed
 
@@ -1269,7 +1468,7 @@ class TranslationPipeline(QObject):
             for file_path, path, text, tag in entries:
                 if not text or not text.strip():
                     continue
-                cached = self.cache.get(text, cache_source_lang, target_lang)
+                cached = self.cache.get(text, cache_source_lang, target_lang, engine=self._cache_engine)
                 if cached is not None and not translation_issues(text, cached):
                     results_map[(file_path, path)] = cached
                     cache_hits += 1
@@ -1297,7 +1496,7 @@ class TranslationPipeline(QObject):
             
             # Cache Check
             if self.cache and not self.settings.get("retry_review_only"):
-                cached = self.cache.get(text, cache_source_lang, target_lang)
+                cached = self.cache.get(text, cache_source_lang, target_lang, engine=self._cache_engine)
                 if cached and not translation_issues(text, cached):
                     # Handle Cache Hit
                     if meta.get('is_merged'):
@@ -1379,8 +1578,17 @@ class TranslationPipeline(QObject):
 
             async def process_results_batch(batch_results):
                 suc, fal = 0, 0
+                # A wrong key or an empty account fails every request the same way: stop and say so
+                # instead of sending the rest of the project through the same error.
                 for res in batch_results:
-                    if self.should_stop: break
+                    if not res.success and any(m in (res.error or "") for m in self.FATAL_AI_ERRORS):
+                        self.logger.error("Stopping: %s", res.error)
+                        self.log_message.emit("error", f"Stopping: {res.error}")
+                        self.should_stop = True
+                        break
+                # Never drop results that already arrived: a Stop pressed mid-window must
+                # not discard finished translations (they also feed the persistent cache).
+                for res in batch_results:
                     meta = res.metadata
                     if not meta: continue
                     if res.success:
@@ -1420,11 +1628,11 @@ class TranslationPipeline(QObject):
                                         results_map[(meta['file'], sp_key)] = sp_text
                                         if self.cache and idx < len(original_entries):
                                             if orig_single and orig_single.strip():
-                                                self.cache.set(orig_single, sp_text, cache_source_lang, target_lang)
+                                                self.cache.set(orig_single, sp_text, cache_source_lang, target_lang, engine=self._cache_engine)
                                     # Also cache the full merged block for whole-block cache lookups
                                     raw_orig_block = meta.get('original_text') or res.original_text
                                     if merged_valid and self.cache and raw_orig_block:
-                                        self.cache.set(raw_orig_block, translated_text, cache_source_lang, target_lang)
+                                        self.cache.set(raw_orig_block, translated_text, cache_source_lang, target_lang, engine=self._cache_engine)
                                     suc += 1
                             else:
                                 self.logger.error(f"Missing merge map for key: {lookup_key}")
@@ -1437,30 +1645,57 @@ class TranslationPipeline(QObject):
                                 fal += 1
                                 continue
                             if self.cache and raw_orig:
-                                self.cache.set(raw_orig, translated_text, cache_source_lang, target_lang)
+                                self.cache.set(raw_orig, translated_text, cache_source_lang, target_lang, engine=self._cache_engine)
                             results_map[(meta['file'], meta['key'])] = translated_text
                             suc += 1
                     else:
                         fal += 1
                         self.logger.warning(f"Translation Failed: {meta.get('key')} - {res.error}")
                         raw_orig = meta.get('original_text') or res.original_text
-                        if not meta.get('is_merged'):
+                        if meta.get('is_merged'):
+                            lookup_key = f"{meta['file']}::{meta['key']}"
+                            original_entries = merged_map.get(lookup_key, [])
+                            if original_entries:
+                                _queue_retry(meta['file'], original_entries)
+                            else:
+                                _mark_issue(meta['file'], meta['key'], raw_orig, "", res.error or "translation failed")
+                        else:
                             _mark_issue(meta['file'], meta['key'], raw_orig, "", res.error or "translation failed")
                             _queue_retry(meta['file'], [(meta.get('description', ''), meta['key'], raw_orig)])
                 if self.cache and self.cache._modified:
                     self.cache.save()
                 return suc, fal
 
+            async def await_unless_stopped(coro):
+                """Await *coro*, cancelling it (and its HTTP requests) as soon as Stop is pressed."""
+                task = asyncio.ensure_future(coro)
+                while not task.done():
+                    await asyncio.wait({task}, timeout=0.2)
+                    if self.should_stop and not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        return []
+                return task.result()
+
             async def run_phase(requests: list[dict]) -> tuple[list, int, int]:
                 results = []
                 success = failed = 0
-                window_size = max(1, min(100, self.translator.batch_size)) if isinstance(self.translator, HyMT2Translator) else len(requests)
+                # Windows bound the work lost on Stop/crash: each finished window is
+                # validated, cached and persisted before the next one starts.
+                window_size = (
+                    max(1, min(100, self.translator.batch_size))
+                    if isinstance(self.translator, HyMT2Translator)
+                    else self.TRANSLATE_WINDOW_SIZE
+                )
                 for start in range(0, len(requests), window_size):
                     if self.should_stop:
                         break
-                    window_results = await self.translator.translate_batch(
+                    window_results = await await_unless_stopped(self.translator.translate_batch(
                         requests[start:start + window_size], progress_callback=on_progress
-                    )
+                    ))
                     results.extend(window_results)
                     window_success, window_failed = await process_results_batch(window_results)
                     success += window_success
@@ -1527,7 +1762,9 @@ class TranslationPipeline(QObject):
                         }
                     })
 
-                retry_results = await self.translator.translate_batch(retry_requests, progress_callback=on_progress)
+                retry_results = await await_unless_stopped(
+                    self.translator.translate_batch(retry_requests, progress_callback=on_progress)
+                )
 
                 for res in retry_results:
                     meta = res.metadata
@@ -1552,7 +1789,7 @@ class TranslationPipeline(QObject):
                             fail_total += 1
                             continue
                         if self.cache and raw_orig:
-                            self.cache.set(raw_orig, translated_text, cache_source_lang, target_lang)
+                            self.cache.set(raw_orig, translated_text, cache_source_lang, target_lang, engine=self._cache_engine)
 
                         results_map[(meta['file'], meta['key'])] = translated_text
                         pending_issues.pop((meta['file'], meta['key']), None)
@@ -1591,9 +1828,9 @@ class TranslationPipeline(QObject):
 
         return results_map
 
-    def _save_translations(self, parsed_files: Dict, results_map: Dict):
+    def _save_translations(self, parsed_files: Dict, results_map: Dict) -> dict[str, str]:
         """Apply translations and save files using parallel processing."""
-        from concurrent.futures import ThreadPoolExecutor, as_completed, wait as _cf_wait, ALL_COMPLETED
+        from concurrent.futures import ThreadPoolExecutor, as_completed, wait as _cf_wait, ALL_COMPLETED, FIRST_COMPLETED
         
         # Build updates map using Fallback Strategy:
         # 1. New translations from current run (results_map)
@@ -1607,7 +1844,8 @@ class TranslationPipeline(QObject):
             file_updates[file_path][path] = text
             
         # B. Fill missing entries from Importer (including Global Distinct rules)
-        for file_path, (parser, entries) in parsed_files.items():
+        imported_files = {} if self.settings.get("retry_review_only") else parsed_files
+        for file_path, (parser, entries) in imported_files.items():
             for path, original_text, tag in entries:
                 # Only fill if not already translated in this run
                 if file_path not in file_updates or path not in file_updates[file_path]:
@@ -1628,7 +1866,7 @@ class TranslationPipeline(QObject):
         if total == 0:
             self.log_message.emit("info", "No files require translation updates.")
             self.progress_updated.emit(1, 1, "Saving completed (0 files).")
-            return
+            return {}
 
         def apply_wordwrap(changes, tag_lookup):
             """Apply word-wrap settings to dialogue text in-place."""
@@ -1637,16 +1875,16 @@ class TranslationPipeline(QObject):
             if not visu_wrap and not auto_wrap:
                 return  # nothing to do — skip the entire loop
 
-            wrap_limit_std = self.settings.get("wordwrap_limit_standard", 54)
-            wrap_limit_portrait = self.settings.get("wordwrap_limit_portrait", 44)
+            wrap_limit_std = self.settings.get("wordwrap_limit_standard", DEFAULT_WRAP_STANDARD)
+            wrap_limit_portrait = self.settings.get("wordwrap_limit_portrait", DEFAULT_WRAP_PORTRAIT)
 
             # Resolution-aware auto-scaling: if the setting is still at the
             # pipeline default (user never touched the slider) and we have
             # a resolution profile, use the estimate from the game's window size.
             if self._project_profile and self._project_profile.window_width > 0:
-                if wrap_limit_std == 54:
+                if wrap_limit_std in UNTOUCHED_WRAP_STANDARD:
                     wrap_limit_std = self._project_profile.estimated_char_limit()
-                if wrap_limit_portrait == 44:
+                if wrap_limit_portrait in UNTOUCHED_WRAP_PORTRAIT:
                     wrap_limit_portrait = self._project_profile.estimated_portrait_char_limit()
 
             for p, text in list(changes.items()):
@@ -1654,7 +1892,11 @@ class TranslationPipeline(QObject):
                 if not (tag.startswith("message_dialogue") or tag.startswith("scroll_text")):
                     continue
                 if visu_wrap:
-                    if not text.startswith("<WordWrap>"):
+                    if (
+                        tag.startswith("message_dialogue")
+                        and not _is_continuation_dialogue_path(p, tag_lookup)
+                        and not text.startswith("<WordWrap>")
+                    ):
                         changes[p] = "<WordWrap>" + text
                 elif auto_wrap and "\n" not in text:
                     width = wrap_limit_portrait if "hasPicture" in tag else wrap_limit_std
@@ -1663,9 +1905,9 @@ class TranslationPipeline(QObject):
                     if reflowed != text:
                         changes[p] = reflowed
 
-        save_start = time.time()
-        PER_FILE_LIMIT_SEC = 60
-        TOTAL_LIMIT_SEC = 300
+        save_start = time.monotonic()
+        PER_FILE_LIMIT_SEC = getattr(self, "SAVE_PER_FILE_LIMIT_SEC", 60)
+        TOTAL_LIMIT_SEC = getattr(self, "SAVE_TOTAL_LIMIT_SEC", 300)
 
         # Determine worker count based on project profile
         if self._project_profile:
@@ -1675,11 +1917,46 @@ class TranslationPipeline(QObject):
 
         self.log_message.emit("info", f"Saving {total} files using {max_workers} parallel workers...")
 
+        patch_web_root = self._resolve_patch_web_root(candidate_files=file_updates.keys())
+        patch_mgr = PatchManager(patch_web_root) if patch_web_root else None
+        review_only = self.settings.get("retry_review_only", False)
+        previous_manifest = load_manifest(patch_web_root) if patch_web_root else None
+        existing_manifest = previous_manifest if review_only else None
+        current_lang = str(self.settings.get("target_lang", "tr") or "tr")
+        # A different target language starts a fresh patch generation instead of mixing
+        # overlay files, UI strings and plugin parameters of two languages.
+        lang_changed = bool(
+            previous_manifest is not None and not review_only and previous_manifest.target_lang != current_lang
+        )
+        patch_lock = threading.Lock()
+        patch_overlay_entries: dict[str, OverlayFileEntry] = {}
+        patch_ui_strings: dict[str, str] = {}
+        patch_translated_plugins: list[dict[str, Any]] | None = None
+        patch_original_plugins: list[dict[str, Any]] | None = None
+
+        # Monotonic start time per file, recorded when a worker actually begins it,
+        # so the collector loop can skip files that hang mid-write.
+        file_starts: dict[str, float] = {}
+
+        def _check_save_deadline(started: float) -> None:
+            now = time.monotonic()
+            if self.should_stop:
+                raise TimeoutError("Stopped by user")
+            if now - started >= PER_FILE_LIMIT_SEC or now - save_start >= TOTAL_LIMIT_SEC:
+                raise TimeoutError("Save deadline exceeded")
+
         def _save_single_file(fp: str) -> tuple[str | None, str | None, float]:
+            nonlocal patch_translated_plugins, patch_original_plugins
             if self.should_stop:
                 return None, "Stopped by user", 0.0
             basename = os.path.basename(fp)
             file_start = time.time()
+            started = time.monotonic()
+            file_starts[fp] = started
+
+            def check_deadline() -> None:
+                _check_save_deadline(started)
+
             try:
                 changes = file_updates.get(fp)
                 if not changes or fp not in parsed_files:
@@ -1689,8 +1966,41 @@ class TranslationPipeline(QObject):
                 tag_lookup = {p: t for p, _t, t in entries}
                 apply_wordwrap(changes, tag_lookup)
 
+                if patch_mgr is not None and file_ext == '.js' and basename.lower() != 'plugins.js':
+                    ui_batch = {
+                        orig_text: changes[path_key]
+                        for path_key, orig_text, _tag in entries
+                        if path_key in changes
+                        and isinstance(orig_text, str)
+                        and isinstance(changes[path_key], str)
+                        and orig_text
+                        and changes[path_key]
+                        and orig_text != changes[path_key]
+                    }
+                    if ui_batch:
+                        with patch_lock:
+                            _check_save_deadline(started)
+                            patch_ui_strings.update(ui_batch)
+                    self._parsed_data_cache.pop(fp, None)
+                    return basename, None, time.time() - file_start
+
                 cached_data = self._parsed_data_cache.get(fp)
-                if file_ext in ('.rvdata2', '.rxdata', '.rvdata') and cached_data is not None:
+                overlay_path = (
+                    patch_mgr.get_overlay_path(fp)
+                    if patch_mgr is not None and file_ext != ".js" and review_only
+                    else None
+                )
+                if patch_mgr is not None and overlay_path:
+                    rel_url = patch_mgr.to_rel_url(fp)
+                    previous_overlay = existing_manifest.overlay.get(rel_url) if existing_manifest and rel_url else None
+                    if previous_overlay and previous_overlay.source_sha256 and compute_file_sha256(fp) != previous_overlay.source_sha256:
+                        return None, "Original game file changed since the patch was created", time.time() - file_start
+                    with patch_mgr.stage_overlay(fp, overlay_path) as staged_path:
+                        new_data = parser.apply_translation(staged_path, changes)
+                elif patch_mgr is not None and review_only and basename.lower() == "plugins.js":
+                    with patch_mgr.stage_plugin_config() as staged_path:
+                        new_data = parser.apply_translation(staged_path, changes)
+                elif file_ext in ('.rvdata2', '.rxdata', '.rvdata') and cached_data is not None:
                     new_data = parser.apply_translation(fp, changes, original_data=cached_data)
                 else:
                     new_data = parser.apply_translation(fp, changes)
@@ -1705,6 +2015,14 @@ class TranslationPipeline(QObject):
                 # Pre-write Invariant Validation & Shadow Dry-Run
                 if file_ext == '.json':
                     orig_json = cached_data if cached_data is not None else getattr(parser, "_last_loaded_data", None)
+                    if orig_json is None and os.path.isfile(fp):
+                        try:
+                            with open(fp, "rb") as orig_fh:
+                                orig_json = orjson.loads(orig_fh.read())
+                        except Exception:
+                            raw_text, _enc = read_text_file(fp)
+                            if raw_text:
+                                orig_json = json.loads(raw_text)
                     if orig_json is not None:
                         val_res = Validator.validate_json_roundtrip(orig_json, new_data)
                         if not val_res.is_valid:
@@ -1724,15 +2042,61 @@ class TranslationPipeline(QObject):
                     val_res = Validator.validate_ruby_roundtrip(new_data)
                     if not val_res.is_valid:
                         return None, f"Pre-write Ruby validation failed for {basename}: {', '.join(val_res.errors)}", time.time() - file_start
+                elif file_ext in ('.mps', '.dat'):
+                    if not isinstance(new_data, (bytes, bytearray)):
+                        return None, f"Expected binary payload for {basename}", time.time() - file_start
+                    val_res = Validator.validate_wolf_roundtrip(bytes(new_data), file_ext, fp)
+                    if not val_res.is_valid:
+                        return None, f"Pre-write WOLF validation failed for {basename}: {', '.join(val_res.errors)}", time.time() - file_start
 
+                rel_url = patch_mgr.to_rel_url(fp) if patch_mgr is not None else None
+                if patch_mgr is not None and (rel_url is not None or basename.lower() == 'plugins.js'):
+                    _check_save_deadline(started)
+                    if file_ext == '.js' and basename.lower() == 'plugins.js':
+                        orig_plugins_list: list[dict[str, Any]] | None = None
+                        try:
+                            raw_plugins_text, _enc = read_text_file(fp)
+                            arr_start = raw_plugins_text.find("[")
+                            arr_end = raw_plugins_text.rfind("]")
+                            if arr_start >= 0 and arr_end > arr_start:
+                                parsed_orig = json.loads(raw_plugins_text[arr_start : arr_end + 1])
+                                if isinstance(parsed_orig, list):
+                                    orig_plugins_list = parsed_orig
+                        except Exception:
+                            orig_plugins_list = None
+                        if isinstance(new_data, list):
+                            with patch_lock:
+                                _check_save_deadline(started)
+                                patch_original_plugins = orig_plugins_list
+                                patch_translated_plugins = new_data
+                    elif file_ext == '.json':
+                        payload_bytes = serialized_bytes if serialized_bytes is not None else orjson.dumps(new_data)
+                        entry = patch_mgr.write_overlay_file(fp, payload_bytes, before_replace=check_deadline)
+                        with patch_lock:
+                            patch_overlay_entries[rel_url] = entry
+                    elif file_ext in ('.txt', '.csv', TS_SCENARIO_EXTENSION):
+                        payload_bytes = new_data.encode('utf-8') if isinstance(new_data, str) else bytes(new_data)
+                        entry = patch_mgr.write_overlay_file(fp, payload_bytes, before_replace=check_deadline)
+                        with patch_lock:
+                            patch_overlay_entries[rel_url] = entry
+                    else:
+                        return None, f"Unsupported extension in patch mode: {file_ext}", time.time() - file_start
+
+                    self._parsed_data_cache.pop(fp, None)
+                    if hasattr(parser, "_last_loaded_data"):
+                        parser._last_loaded_data = None
+                    return basename, None, time.time() - file_start
+
+                _check_save_deadline(started)
                 # Create backup before writing
                 if self.backup_manager:
                     backup_path = self.backup_manager.create_backup(fp)
                     if not backup_path:
-                        self.logger.warning(f"Backup failed for {basename}, proceeding with caution")
+                        return None, f"Backup failed for {basename}", time.time() - file_start
 
+                _check_save_deadline(started)
                 # Write directly using safe_write (temp file + atomic replace)
-                with safe_write(fp, 'wb') as f:
+                with safe_write(fp, 'wb', before_replace=check_deadline) as f:
                     if file_ext == '.json':
                         f.write(serialized_bytes if serialized_bytes is not None else orjson.dumps(new_data))
                     elif file_ext == '.js':
@@ -1759,6 +2123,7 @@ class TranslationPipeline(QObject):
                             return None, f"Expected binary payload for {basename}", time.time() - file_start
                     else:
                         return None, f"Unsupported extension: {file_ext}", time.time() - file_start
+                    _check_save_deadline(started)
 
                 # Release per-file cached data to bound peak memory on large Ruby projects
                 self._parsed_data_cache.pop(fp, None)
@@ -1767,11 +2132,6 @@ class TranslationPipeline(QObject):
 
                 return basename, None, time.time() - file_start
             except Exception as exc:
-                if self.backup_manager:
-                    backups = self.backup_manager.get_backups_for_file(fp)
-                    if backups:
-                        self.backup_manager.restore_backup(backups[-1], fp)
-                        self.logger.info(f"Restored {basename} from backup following save error")
                 return None, str(exc), time.time() - file_start
 
         # Sort files so .js (e.g. plugins.js) is submitted first
@@ -1783,43 +2143,163 @@ class TranslationPipeline(QObject):
         saved_filenames: list = []
         last_save_progress_time = 0.0
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {executor.submit(_save_single_file, fp): fp for fp in sorted_files}
-            for idx, future in enumerate(as_completed(futures)):
+        # NOTE: no `with` block on purpose. Its __exit__ calls shutdown(wait=True),
+        # which would block on a hung worker and defeat every timeout below
+        # (including Stop). The collector polls with a short timeout instead.
+        executor = ThreadPoolExecutor(max_workers=max_workers)
+        futures = {executor.submit(_save_single_file, fp): fp for fp in sorted_files}
+        pending = set(futures)
+        done_count = 0
+        failed_files: dict[str, str] = {}
+        skipped_files: list[str] = []
+
+        def _emit_save_progress(force: bool = False) -> None:
+            nonlocal last_save_progress_time
+            now_ms = time.time() * 1000
+            if force or (now_ms - last_save_progress_time >= self._progress_throttle_ms) or (done_count == total):
+                last_save_progress_time = now_ms
+                self.progress_updated.emit(done_count, total, f"Saving... {done_count}/{total}")
+
+        try:
+            while pending:
                 if self.should_stop:
-                    executor.shutdown(wait=False, cancel_futures=True)
+                    failed_files.update((futures[future], "Stopped by user") for future in pending)
                     break
 
-                total_elapsed = time.time() - save_start
-                if total_elapsed > TOTAL_LIMIT_SEC:
-                    self.log_message.emit("warning", f"Save phase exceeded {TOTAL_LIMIT_SEC}s limit — stopping ({len(saved_filenames)}/{total} files saved)")
-                    executor.shutdown(wait=False, cancel_futures=True)
+                if time.monotonic() - save_start > TOTAL_LIMIT_SEC:
+                    self.log_message.emit(
+                        "warning",
+                        f"Save phase exceeded {TOTAL_LIMIT_SEC}s limit — stopping "
+                        f"({len(saved_filenames)}/{total} files saved)",
+                    )
+                    failed_files.update((futures[f], "Save deadline exceeded") for f in pending)
+                    skipped_files.extend(os.path.basename(futures[f]) for f in pending)
                     break
 
-                fp = futures[future]
-                basename = os.path.basename(fp)
-                try:
-                    saved_name, err_msg, file_elapsed = future.result()
-                    if err_msg:
-                        self.logger.error(f"Error saving {basename}: {err_msg}")
-                        self.log_message.emit("warning", f"Failed to save {basename}: {err_msg}")
-                    elif saved_name:
-                        saved_filenames.append(saved_name)
-                    if file_elapsed > PER_FILE_LIMIT_SEC:
-                        self.log_message.emit("warning", f"Slow save: {basename} took {file_elapsed:.0f}s")
-                except Exception as exc:
-                    self.logger.error(f"Save worker error on {basename}: {exc}")
-                    self.log_message.emit("warning", f"Failed to save {basename}: {exc}")
+                done, pending = _cf_wait(pending, timeout=1.0, return_when=FIRST_COMPLETED)
 
-                now_ms = time.time() * 1000
-                if (now_ms - last_save_progress_time >= self._progress_throttle_ms) or (idx + 1 == total):
-                    last_save_progress_time = now_ms
-                    self.progress_updated.emit(idx + 1, total, f"Saving... {idx + 1}/{total}")
+                # Skip files whose worker has been running longer than the per-file limit.
+                now_mono = time.monotonic()
+                for fut in list(pending):
+                    fp = futures[fut]
+                    started = file_starts.get(fp)
+                    if started is not None and (now_mono - started) > PER_FILE_LIMIT_SEC:
+                        pending.discard(fut)
+                        fut.cancel()
+                        basename = os.path.basename(fp)
+                        skipped_files.append(basename)
+                        failed_files[fp] = "Save deadline exceeded"
+                        done_count += 1
+                        self.logger.error(f"Save of {basename} exceeded {PER_FILE_LIMIT_SEC}s — skipped")
+                        self.log_message.emit(
+                            "warning",
+                            f"Skipped {basename}: save took longer than {PER_FILE_LIMIT_SEC}s. "
+                            "The original file was left untouched unless the write already finished.",
+                        )
+                        _emit_save_progress()
+
+                for future in done:
+                    done_count += 1
+                    fp = futures[future]
+                    basename = os.path.basename(fp)
+                    try:
+                        saved_name, err_msg, file_elapsed = future.result()
+                        if err_msg:
+                            failed_files[fp] = err_msg
+                            self.logger.error(f"Error saving {basename}: {err_msg}")
+                            self.log_message.emit("warning", f"Failed to save {basename}: {err_msg}")
+                        elif saved_name:
+                            saved_filenames.append(saved_name)
+                        if file_elapsed > PER_FILE_LIMIT_SEC:
+                            self.log_message.emit("warning", f"Slow save: {basename} took {file_elapsed:.0f}s")
+                    except Exception as exc:
+                        failed_files[fp] = str(exc)
+                        self.logger.error(f"Save worker error on {basename}: {exc}")
+                        self.log_message.emit("warning", f"Failed to save {basename}: {exc}")
+                    _emit_save_progress()
+        finally:
+            # Never wait for stuck workers; cancel anything not yet started.
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        if skipped_files:
+            self.log_message.emit(
+                "warning",
+                f"{len(skipped_files)} file(s) were not saved: {', '.join(skipped_files[:10])}"
+                + (" ..." if len(skipped_files) > 10 else ""),
+            )
 
         success_count = len(saved_filenames)
 
-        if any(os.path.basename(path).lower() == HENDRIX_CSV_FILENAME for path in file_updates):
-            self._ensure_hendrix_target_language(file_updates.keys())
+        saved_updates = [path for path in file_updates if path not in failed_files]
+        has_hendrix_update = any(os.path.basename(path).lower() == HENDRIX_CSV_FILENAME for path in saved_updates)
+
+        if patch_mgr is not None and (
+            patch_overlay_entries
+            or patch_ui_strings
+            or patch_translated_plugins is not None
+            or has_hendrix_update
+            or self._pending_patch_font_path
+        ):
+            try:
+                if has_hendrix_update:
+                    hendrix_orig, hendrix_updated = self._build_hendrix_plugin_param_override(
+                        saved_updates,
+                        existing_translated=patch_translated_plugins,
+                    )
+                    if hendrix_updated is not None:
+                        patch_translated_plugins = hendrix_updated
+                        if patch_original_plugins is None:
+                            patch_original_plugins = hendrix_orig
+
+                params_rel = None
+                if patch_translated_plugins is not None:
+                    params_rel = patch_mgr.write_plugin_params(
+                        patch_translated_plugins, patch_original_plugins, replace=lang_changed
+                    )
+                ui_rel = (
+                    patch_mgr.write_ui_strings(patch_ui_strings, replace=lang_changed) if patch_ui_strings else None
+                )
+                font_rel = patch_mgr.install_font(self._pending_patch_font_path) if self._pending_patch_font_path else None
+
+                patch_mgr.register_runtime_plugin(self.backup_manager)
+                engine_code = (
+                    self._project_profile.engine_profile.engine.value
+                    if self._project_profile is not None
+                    else ("mv" if os.path.basename(patch_mgr.web_root).lower() == "www" else "mz")
+                )
+                patch_mgr.finalize_manifest(
+                    patch_overlay_entries,
+                    engine=engine_code,
+                    target_lang=str(self.settings.get("target_lang", "tr") or "tr"),
+                    plugin_params_file=params_rel,
+                    ui_strings_file=ui_rel,
+                    font_file=font_rel,
+                    font_family=self._pending_patch_font_family,
+                    merge_existing=True,
+                    replace_content=lang_changed,
+                )
+                if lang_changed:
+                    stale = patch_mgr.prune_unreferenced()
+                    self.log_message.emit(
+                        "info",
+                        f"Target language changed ({previous_manifest.target_lang} -> {current_lang}); "
+                        f"removed {len(stale)} stale patch file(s).",
+                    )
+                ui_count_note = f", {len(patch_ui_strings)} UI string(s)" if patch_ui_strings else ""
+                self.log_message.emit(
+                    "info",
+                    f"Non-destructive MV/MZ runtime patch updated ({len(patch_overlay_entries)} overlay file(s){ui_count_note}) — original game files untouched.",
+                )
+            except (OSError, ValueError) as error:
+                reason = f"Runtime patch could not be published: {error}"
+                unpublished = [path for path in saved_updates if patch_mgr.to_rel_url(path)]
+                failed_files.update((path, reason) for path in unpublished)
+                success_count -= len(unpublished)
+                self.logger.error(reason)
+                self.log_message.emit("warning", reason)
+
+        if patch_mgr is None and has_hendrix_update:
+            self._ensure_hendrix_target_language(saved_updates)
 
         self.log_message.emit("success", f"Successfully saved {success_count} files.")
 
@@ -1835,17 +2315,109 @@ class TranslationPipeline(QObject):
         try:
             from src.core.parsers.wolf_isolation import isolate_conflicting_wolf_archives
             project_path = self.settings.get("project_path") or (os.path.dirname(self._project_profile.project_path) if self._project_profile else None)
-            if project_path:
+            if project_path and any(path.lower().endswith((".mps", ".dat")) for path in saved_updates):
                 isolated = isolate_conflicting_wolf_archives(project_path)
                 if isolated:
                     self.log_message.emit(
                         "info",
-                        f"WOLF RPG motorunun çevrilmiş dosyaları okuyabilmesi için {len(isolated)} arşiv "
-                        f"otomatik olarak 'Data/_wolf_original/' klasörüne yedeklendi: {', '.join(isolated)}"
+                        tr(
+                            "backend.wolf_isolated",
+                            "{count} archive(s) were moved to 'Data/_wolf_original/' so the WOLF RPG engine "
+                            "can read the translated files: {names}",
+                            count=len(isolated), names=", ".join(isolated),
+                        )
                     )
         except Exception as iso_err:
             self.logger.warning("Failed to isolate WOLF archives: %s", iso_err)
+        return failed_files
 
+
+    def _apply_hendrix_target_language_to_plugins(
+        self,
+        plugins: list[dict[str, Any]],
+        target_lang: str,
+    ) -> bool:
+        """Mutate *plugins* in-memory to register and activate *target_lang* for Hendrix."""
+        changed = False
+        for plugin in plugins:
+            if not isinstance(plugin, dict) or plugin.get("name") != self.HENDRIX_PLUGIN_NAME:
+                continue
+            params = plugin.get("parameters")
+            if not isinstance(params, dict):
+                continue
+
+            raw_languages = params.get("Languages", "[]")
+            language_entries = self._parse_hendrix_language_entries(raw_languages)
+            known_symbols = {entry.get("Symbol", "").strip().lower() for entry in language_entries}
+            if target_lang not in known_symbols:
+                font_size = "28"
+                if language_entries:
+                    font_size = str(language_entries[0].get("FontSize", "28") or "28")
+                language_entries.append({
+                    "Name": self._display_name_for_language(target_lang),
+                    "Symbol": target_lang,
+                    "Font": "",
+                    "FontSize": font_size,
+                })
+                params["Languages"] = json.dumps(
+                    [json.dumps(entry, ensure_ascii=False) for entry in language_entries],
+                    ensure_ascii=False,
+                )
+                changed = True
+
+            if params.get("Default Language") != target_lang:
+                params["Default Language"] = target_lang
+                changed = True
+            break
+        return changed
+
+    def _build_hendrix_plugin_param_override(
+        self,
+        updated_files: Any,
+        existing_translated: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
+        """Build Hendrix plugin parameter overrides for runtime Patch Mode without mutating `plugins.js`."""
+        target_lang = str(self.settings.get("target_lang", "tr") or "tr").strip().lower()
+        if not target_lang:
+            return None, existing_translated
+
+        csv_files = [
+            path for path in updated_files
+            if os.path.basename(path).lower() == HENDRIX_CSV_FILENAME
+        ]
+        if not csv_files:
+            return None, existing_translated
+
+        plugin_js_path = self._find_hendrix_plugin_js(csv_files[0])
+        if not plugin_js_path or not os.path.exists(plugin_js_path):
+            return None, existing_translated
+
+        try:
+            with open(plugin_js_path, "r", encoding="utf-8-sig") as handle:
+                payload = handle.read()
+            start = payload.find("[")
+            end = payload.rfind("]")
+            if start < 0 or end < 0:
+                return None, existing_translated
+            orig_plugins = json.loads(payload[start : end + 1])
+            if not isinstance(orig_plugins, list):
+                return None, existing_translated
+        except Exception as error:
+            self.logger.warning(f"Failed to read Hendrix plugin config for patch mode: {error}")
+            return None, existing_translated
+
+        working = (
+            json.loads(json.dumps(existing_translated))
+            if existing_translated is not None
+            else json.loads(json.dumps(orig_plugins))
+        )
+        if self._apply_hendrix_target_language_to_plugins(working, target_lang):
+            self.log_message.emit(
+                "info",
+                f"Prepared Hendrix Localization runtime parameter override for '{target_lang}'",
+            )
+            return orig_plugins, working
+        return orig_plugins, existing_translated
 
     def _ensure_hendrix_target_language(self, updated_files: Any) -> None:
         """Ensure Hendrix Localization knows about the active target language."""
@@ -1873,38 +2445,7 @@ class TranslationPipeline(QObject):
                 return
 
             plugins = json.loads(payload[start : end + 1])
-            changed = False
-
-            for plugin in plugins:
-                if not isinstance(plugin, dict) or plugin.get("name") != self.HENDRIX_PLUGIN_NAME:
-                    continue
-                params = plugin.get("parameters")
-                if not isinstance(params, dict):
-                    continue
-
-                raw_languages = params.get("Languages", "[]")
-                language_entries = self._parse_hendrix_language_entries(raw_languages)
-                known_symbols = {entry.get("Symbol", "").strip().lower() for entry in language_entries}
-                if target_lang not in known_symbols:
-                    font_size = "28"
-                    if language_entries:
-                        font_size = str(language_entries[0].get("FontSize", "28") or "28")
-                    language_entries.append({
-                        "Name": self._display_name_for_language(target_lang),
-                        "Symbol": target_lang,
-                        "Font": "",
-                        "FontSize": font_size,
-                    })
-                    params["Languages"] = json.dumps(
-                        [json.dumps(entry, ensure_ascii=False) for entry in language_entries],
-                        ensure_ascii=False,
-                    )
-                    changed = True
-
-                if params.get("Default Language") != target_lang:
-                    params["Default Language"] = target_lang
-                    changed = True
-                break
+            changed = self._apply_hendrix_target_language_to_plugins(plugins, target_lang)
 
             if not changed:
                 return

@@ -5,15 +5,14 @@ from __future__ import annotations
 
 import ast
 import logging
-import threading
+import re
 from dataclasses import dataclass
 from collections import Counter
 from typing import Any, Iterable
 
 logger = logging.getLogger(__name__)
-_TREE_SITTER_LOCK = threading.RLock()
 
-from .js_tokenizer import JSStringTokenizer
+from .js_tokenizer import JSStringTokenizer, _TREE_SITTER_LOCK
 from src.utils.file_ops import read_text_file
 
 try:
@@ -57,6 +56,8 @@ class JavaScriptAstAuditExtractor:
         "drawactorname",
         "settext",
         "$gamemessage.add",  # Core MV/MZ message display
+        "$gamemessage.setspeakername",
+        "$gamemessage.setchoices",
     }
     NEGATIVE_CALLEE_HINTS = {
         "imagemanager.load",
@@ -139,7 +140,15 @@ class JavaScriptAstAuditExtractor:
         "confirm",
         "prompt",
         "$gamemessage.add",
+        "$gamemessage.setspeakername",
+        "$gamemessage.setchoices",
     }
+    _NON_UI_LOWER_WORDS = frozenset({
+        "top", "bottom", "left", "right", "center", "middle",
+        "width", "height", "normal", "bold", "italic", "solid",
+        "hidden", "visible", "block", "inline", "flex", "grid",
+        "static", "fixed", "relative", "absolute",
+    })
     SAFE_SINK_TEXT_HINTS = {
         "text",
         "message",
@@ -182,6 +191,110 @@ class JavaScriptAstAuditExtractor:
         with _TREE_SITTER_LOCK:
             return self._extract_safe_sink_entries_unlocked(js_code)
 
+    def extract_safe_sink_spans_from_source(
+        self, js_code: str
+    ) -> tuple[list[tuple[int, int, str, str]], str]:
+        """Extract (char_start, char_end, text, quote_char) spans from safe JS sinks."""
+        with _TREE_SITTER_LOCK:
+            return self._extract_safe_sink_spans_unlocked(js_code)
+
+    def validate_syntax_from_source(self, js_code: str) -> tuple[bool, list[str]]:
+        """Validate JS syntax using non-recursive TreeCursor under _TREE_SITTER_LOCK."""
+        if not js_code or not js_code.strip():
+            return True, []
+        if self._parser is None:
+            return True, []
+
+        with _TREE_SITTER_LOCK:
+            tree = self._parser.parse(js_code.encode("utf-8"))
+            if not tree.root_node.has_error:
+                return True, []
+
+            error_locs: list[str] = []
+            cursor = tree.root_node.walk()
+            while len(error_locs) < 3:
+                current = cursor.node
+                if current.is_error or current.is_missing:
+                    error_locs.append(f"line {current.start_point[0] + 1}, col {current.start_point[1]}")
+                if current.has_error and cursor.goto_first_child():
+                    continue
+                while not cursor.goto_next_sibling():
+                    if not cursor.goto_parent():
+                        return False, error_locs
+            return False, error_locs
+
+    @staticmethod
+    def _build_byte_to_char_map(js_code: str) -> list[int]:
+        byte_to_char: list[int] = []
+        for char_idx, ch in enumerate(js_code):
+            byte_to_char.extend([char_idx] * len(ch.encode("utf-8")))
+        byte_to_char.append(len(js_code))
+        return byte_to_char
+
+    def _is_safe_sink_with_context(
+        self,
+        node: Any,
+        text_value: str,
+        source_bytes: bytes,
+        js_code: str,
+        char_start: int,
+    ) -> bool:
+        if not self._is_safe_sink_string(node, text_value, source_bytes):
+            return False
+        if self._tokenizer._is_in_comparison(js_code, char_start):
+            return False
+        if self._tokenizer._is_in_regex_constructor(js_code, char_start):
+            return False
+        if self._tokenizer._is_in_string_raw_template(js_code, char_start):
+            return False
+        if self._tokenizer._is_in_path_constructor(js_code, char_start):
+            return False
+        if self._tokenizer._is_in_code_constructor(js_code, char_start):
+            return False
+        if self._tokenizer._is_in_data_wrapper(js_code, char_start):
+            return False
+        if self._tokenizer._is_in_separator_helper(js_code, char_start, text_value):
+            return False
+        return True
+
+    def _extract_safe_sink_spans_unlocked(
+        self, js_code: str
+    ) -> tuple[list[tuple[int, int, str, str]], str]:
+        if not js_code.strip():
+            return [], self.engine_name
+
+        if self._parser is None:
+            return [], self.engine_name
+
+        source_bytes = js_code.encode("utf-8")
+        tree = self._parser.parse(source_bytes)
+        byte_to_char = self._build_byte_to_char_map(js_code)
+
+        spans: list[tuple[int, int, str, str]] = []
+        seen_starts: set[int] = set()
+
+        for node in self._iter_string_nodes(tree.root_node):
+            raw_text = source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
+            if not raw_text:
+                continue
+            text_value = self._decode_string_value(source_bytes, node)
+            char_start = byte_to_char[node.start_byte] if node.start_byte < len(byte_to_char) else len(js_code)
+            char_end = byte_to_char[node.end_byte] if node.end_byte < len(byte_to_char) else len(js_code)
+
+            if not self._is_safe_sink_with_context(node, text_value, source_bytes, js_code, char_start):
+                continue
+            if char_start in seen_starts:
+                continue
+            seen_starts.add(char_start)
+
+            if node.type == "template_string":
+                quote = "`"
+            else:
+                quote = raw_text[0] if raw_text[0] in ('"', "'") else '"'
+            spans.append((char_start, char_end, text_value, quote))
+
+        return spans, self.engine_name
+
     def _extract_safe_sink_entries_unlocked(self, js_code: str) -> tuple[list[AuditEntry], str]:
         if not js_code.strip():
             return [], self.engine_name
@@ -191,13 +304,15 @@ class JavaScriptAstAuditExtractor:
 
         source_bytes = js_code.encode("utf-8")
         tree = self._parser.parse(source_bytes)
+        byte_to_char = self._build_byte_to_char_map(js_code)
 
         entries: list[AuditEntry] = []
         seen_paths: set[str] = set()
 
         for node in self._iter_string_nodes(tree.root_node):
             text_value = self._decode_string_value(source_bytes, node)
-            if not self._is_safe_sink_string(node, text_value, source_bytes):
+            char_start = byte_to_char[node.start_byte] if node.start_byte < len(byte_to_char) else len(js_code)
+            if not self._is_safe_sink_with_context(node, text_value, source_bytes, js_code, char_start):
                 continue
 
             path = f"@SAFE{node.start_point.row}:{node.start_point.column}"
@@ -413,6 +528,15 @@ class JavaScriptAstAuditExtractor:
             return "medium"
         return "low"
 
+    def _is_comparison_binary(self, node: Any, source_bytes: bytes) -> bool:
+        if node is None or node.type != "binary_expression":
+            return False
+        op_node = node.child_by_field_name("operator")
+        if op_node is None:
+            return False
+        op = source_bytes[op_node.start_byte : op_node.end_byte].decode("utf-8", errors="ignore").strip()
+        return op in {"==", "===", "!=", "!==", "<", "<=", ">", ">="}
+
     def _is_safe_sink_string(self, node: Any, text_value: str, source_bytes: bytes) -> bool:
         stripped = text_value.strip()
         if not stripped:
@@ -421,16 +545,19 @@ class JavaScriptAstAuditExtractor:
         if self._tokenizer._is_technical_string(stripped):
             return False
 
+        if node.parent is not None and self._is_comparison_binary(node.parent, source_bytes):
+            return False
+
         callee_name, arg_index = self._get_call_context(node, source_bytes)
         if callee_name is not None:
             normalized_callee = callee_name.lower()
             if any(hint in normalized_callee for hint in self.SAFE_SINK_CALL_HINTS):
                 if arg_index == 0:
-                    return self._looks_textual_candidate(stripped)
+                    return self._looks_textual_candidate(stripped, allow_ui_label=True)
                 if normalized_callee.endswith("addcommand") and arg_index == 1:
                     return False
             if normalized_callee.endswith("setvalue") and arg_index == 1:
-                return self._looks_textual_candidate(stripped)
+                return self._looks_textual_candidate(stripped, allow_ui_label=False)
             return False
 
         pair_key = self._get_pair_value_key(node, source_bytes)
@@ -453,13 +580,22 @@ class JavaScriptAstAuditExtractor:
             return False
         return any(hint in normalized for hint in self.SAFE_SINK_TEXT_HINTS)
 
-    def _looks_textual_candidate(self, text_value: str) -> bool:
+    def _looks_textual_candidate(self, text_value: str, *, allow_ui_label: bool = False) -> bool:
         stripped = text_value.strip()
         if not stripped:
             return False
-        if len(stripped) >= 4 and (" " in stripped or any(ord(char) > 127 for char in stripped)):
+        if any(ord(char) > 127 for char in stripped):
+            return any(ch.isalnum() for ch in stripped)
+        if len(stripped) >= 4 and " " in stripped:
             return True
-        return any(mark in stripped for mark in ("!", "?", ".", ":", ";")) and len(stripped) >= 4
+        if any(mark in stripped for mark in ("!", "?", ".", ":", ";")) and len(stripped) >= 4:
+            return True
+        if allow_ui_label:
+            if stripped in self._NON_UI_LOWER_WORDS:
+                return False
+            if re.fullmatch(r"[A-Za-z][A-Za-z'\-]{1,30}", stripped):
+                return True
+        return False
 
     def _score_key_hint(self, key_name: str) -> int:
         lower_key = key_name.lower()
@@ -531,7 +667,9 @@ class JavaScriptAstAuditExtractor:
 
     def _get_call_context(self, node: Any, source_bytes: bytes) -> tuple[str | None, int | None]:
         current = node
-        while current.parent is not None and current.parent.type in {"binary_expression", "parenthesized_expression"}:
+        while current.parent is not None and current.parent.type in {"binary_expression", "parenthesized_expression", "array"}:
+            if current.parent.type == "binary_expression" and self._is_comparison_binary(current.parent, source_bytes):
+                return None, None
             current = current.parent
 
         parent = current.parent

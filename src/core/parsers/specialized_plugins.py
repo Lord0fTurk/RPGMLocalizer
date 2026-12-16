@@ -24,6 +24,17 @@ logger = logging.getLogger(__name__)
 # Shared helpers
 # ---------------------------------------------------------------------------
 
+_PATH_DOT_ESCAPE = "__DOT__"
+_PATH_DOT_ESCAPE_ESC = "__DOT_ESC__"
+
+
+def _escape_key(key: str) -> str:
+    """Escape dots in dict keys to match JsonParser._escape_path_key."""
+    if not isinstance(key, str):
+        return str(key)
+    return key.replace(_PATH_DOT_ESCAPE, _PATH_DOT_ESCAPE_ESC).replace(".", _PATH_DOT_ESCAPE)
+
+
 def _safe_str(value: Any) -> str | None:
     """Return stripped string or None for non-string / blank values."""
     if not isinstance(value, str):
@@ -418,12 +429,13 @@ class VisuMZ_MessageCoreParser(PluginParser):
         results: list[tuple[str, str, str]] = []
         for key, value in parameters.items():
             parsed = _parse_json_value(value)
+            escaped_key = _escape_key(key)
             if parsed is not None:
-                self._walk_struct(parsed, f"{path_prefix}.{key}", results, depth=0)
+                self._walk_struct(parsed, f"{path_prefix}.{escaped_key}.@JSON", results, depth=0)
             elif isinstance(value, str):
                 text = _safe_str(value)
                 if text and self._key_is_text(key) and _looks_translatable(text, vocab_context=True):
-                    results.append((f"{path_prefix}.{key}", text, "dialogue_block"))
+                    results.append((f"{path_prefix}.{escaped_key}", text, "dialogue_block"))
         return results
 
     def _key_is_text(self, key: str) -> bool:
@@ -439,7 +451,7 @@ class VisuMZ_MessageCoreParser(PluginParser):
             return
         if isinstance(obj, dict):
             for k, v in obj.items():
-                child_path = f"{path}.{k}"
+                child_path = f"{path}.{_escape_key(str(k))}"
                 parsed = _parse_json_value(v)
                 if parsed is not None:
                     self._walk_struct(parsed, f"{child_path}.@JSON", results, depth + 1)
@@ -499,6 +511,7 @@ class VisuMZ_ItemsEquipsCoreParser(PluginParser):
             # Skip code-suffix keys (e.g. "ItemQuantityFmt:func")
             if any(key.endswith(s) for s in self._CODE_SUFFIXES):
                 continue
+            escaped_key = _escape_key(key)
             # Vocab struct — all string values inside are UI labels
             if key in ('Vocab', 'StatusWindow', 'ButtonAssist'):
                 parsed = _parse_json_value(value)
@@ -506,12 +519,12 @@ class VisuMZ_ItemsEquipsCoreParser(PluginParser):
                     for vk, vv in parsed.items():
                         text = _safe_str(vv)
                         if text and _looks_translatable(text, vocab_context=True):
-                            results.append((f"{path_prefix}.{key}.{vk}", text, "system"))
+                            results.append((f"{path_prefix}.{escaped_key}.@JSON.{_escape_key(str(vk))}", text, "system"))
             elif isinstance(value, str):
                 text = _safe_str(value)
                 if text and any(h in key.lower() for h in ('text', 'label', 'name', 'vocab')):
                     if _looks_translatable(text, vocab_context=True):
-                        results.append((f"{path_prefix}.{key}", text, "system"))
+                        results.append((f"{path_prefix}.{escaped_key}", text, "system"))
         return results
 
 
@@ -544,20 +557,25 @@ class CGMZ_AchievementsParser(PluginParser):
         for key, value in parameters.items():
             if key in self._SKIP_KEYS:
                 continue
+            escaped_key = _escape_key(key)
             parsed = _parse_json_value(value)
             if parsed is not None:
+                base_json_path = f"{path_prefix}.{escaped_key}.@JSON"
                 # Array of achievement objects
                 if isinstance(parsed, list):
                     for i, item in enumerate(parsed):
-                        item_parsed = _parse_json_value(item) if isinstance(item, str) else item
-                        if isinstance(item_parsed, dict):
-                            self._extract_achievement(item_parsed, f"{path_prefix}.{key}.{i}", results)
+                        if isinstance(item, str):
+                            item_parsed = _parse_json_value(item)
+                            if isinstance(item_parsed, dict):
+                                self._extract_achievement(item_parsed, f"{base_json_path}.{i}.@JSON", results)
+                        elif isinstance(item, dict):
+                            self._extract_achievement(item, f"{base_json_path}.{i}", results)
                 elif isinstance(parsed, dict):
-                    self._extract_achievement(parsed, f"{path_prefix}.{key}", results)
+                    self._extract_achievement(parsed, base_json_path, results)
             elif isinstance(value, str) and key in self._TEXT_KEYS:
                 text = _safe_str(value)
                 if text and _looks_translatable(text):
-                    results.append((f"{path_prefix}.{key}", text, "dialogue_block"))
+                    results.append((f"{path_prefix}.{escaped_key}", text, "dialogue_block"))
         return results
 
     def _extract_achievement(self, obj: dict, path: str, results: list) -> None:
@@ -567,7 +585,7 @@ class CGMZ_AchievementsParser(PluginParser):
             text = _safe_str(v)
             if text and (k in self._TEXT_KEYS or any(h in k for h in ('Name', 'Desc', 'Text'))):
                 if _looks_translatable(text) or '\n' in text:
-                    results.append((f"{path}.{k}", text, "dialogue_block"))
+                    results.append((f"{path}.{_escape_key(str(k))}", text, "dialogue_block"))
 
 
 # ---------------------------------------------------------------------------

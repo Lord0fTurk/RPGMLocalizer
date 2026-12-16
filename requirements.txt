@@ -1,10 +1,6 @@
 # Core UI — QML runtime (PyQt6-Qt6 and PyQt6-sip are pulled automatically)
 PyQt6>=6.8.1
 
-# Legacy PyWidget UI — kept for backward compatibility during transition
-# Can be removed once src/ui/ is fully deprecated
-PyQt6-Fluent-Widgets[full]>=1.11.2
-
 # Ruby Marshal parsing for XP/VX/Ace
 rubymarshal>=1.2.10
 

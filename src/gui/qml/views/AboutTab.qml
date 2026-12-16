@@ -1,6 +1,7 @@
 import QtQuick 2.15
 import QtQuick.Controls 2.15
 import QtQuick.Layouts 1.15
+import "../components"
 
 Item {
     id: root
@@ -22,8 +23,8 @@ Item {
                 Layout.fillWidth: true
                 implicitHeight: heroCol.implicitHeight + 48
                 radius: 16
-                color: t ? t.bg3 : "#22222f"
-                border.color: t ? t.border1 : "#2e2e3e"
+                color: Theme.bg3
+                border.color: Theme.border1
                 border.width: 1
 
                 // Top gradient stripe
@@ -32,9 +33,9 @@ Item {
                     anchors.top: parent.top; anchors.topMargin: 0
                     gradient: Gradient {
                         orientation: Gradient.Horizontal
-                        GradientStop { position: 0.0; color: t ? t.accentDark : "#5a4dd4" }
-                        GradientStop { position: 0.5; color: t ? t.accent     : "#7c6cf8" }
-                        GradientStop { position: 1.0; color: t ? t.accentLight: "#a89bf9" }
+                        GradientStop { position: 0.0; color: Theme.accentDark }
+                        GradientStop { position: 0.5; color: Theme.accent }
+                        GradientStop { position: 1.0; color: Theme.accentLight }
                     }
                 }
 
@@ -45,7 +46,7 @@ Item {
 
                     // Icon + Title row
                     RowLayout {
-                        spacing: t ? t.spaceLG : 16
+                        spacing: Theme.spaceLG
 
                         Item {
                             width: 64; height: 64
@@ -55,8 +56,8 @@ Item {
                                 anchors.centerIn: parent
                                 width: 64; height: 64
                                 radius: 16
-                                color: Qt.rgba(0, 240, 255, 0.08)
-                                border.color: Qt.rgba(0, 240, 255, 0.25)
+                                color: Theme.alpha(Theme.accent, 0.08)
+                                border.color: Theme.alpha(Theme.accent, 0.25)
                                 border.width: 1
                             }
 
@@ -74,7 +75,9 @@ Item {
 
                             Text {
                                 anchors.centerIn: parent
-                                text: "⚡"
+                                text: Icons.zap
+                                font.family: Icons.family
+                                color: Theme.accent
                                 font.pixelSize: 32
                                 visible: appBackend.appIconUrl.length === 0
                             }
@@ -90,14 +93,14 @@ Item {
                                     font.pixelSize: 26
                                     font.bold: true
                                     font.letterSpacing: 0.5
-                                    color: t ? t.textPrimary : "#ffffff"
+                                    color: Theme.textPrimary
                                 }
                                 Text {
                                     text: "Localizer"
                                     font.pixelSize: 26
                                     font.bold: true
                                     font.letterSpacing: 0.5
-                                    color: t ? t.accentLight : "#a89bf9"
+                                    color: Theme.accentLight
                                 }
                             }
 
@@ -108,8 +111,8 @@ Item {
                                     height: 20
                                     width: aboutVersionText.implicitWidth + 12
                                     radius: 10
-                                    color: Qt.rgba(124, 108, 248, 0.16)
-                                    border.color: Qt.rgba(124, 108, 248, 0.35)
+                                    color: Theme.alpha(Theme.accent, 0.16)
+                                    border.color: Theme.alpha(Theme.accent, 0.35)
                                     border.width: 1
 
                                     Text {
@@ -118,32 +121,32 @@ Item {
                                         text: appBackend.appVersion
                                         font.pixelSize: 11
                                         font.bold: true
-                                        color: t ? t.accentLight : "#a89bf9"
+                                        color: Theme.accentLight
                                     }
                                 }
 
                                 Text {
                                     text: localeManager.strings.about.tagline
-                                    font.pixelSize: t ? t.fontSizeMD : 13
-                                    color: t ? t.textMuted : "#55556a"
+                                    font.pixelSize: Theme.fontSizeMD
+                                    color: Theme.textMuted
                                 }
                             }
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: t ? t.border1 : "#2e2e3e" }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.border1 }
 
                     Text {
                         Layout.fillWidth: true
                         text: localeManager.strings.about.description
-                        font.pixelSize: t ? t.fontSizeMD : 13
-                        color: t ? t.textSecondary : "#9090b8"
+                        font.pixelSize: Theme.fontSizeMD
+                        color: Theme.textSecondary
                         wrapMode: Text.Wrap
                     }
 
                     // Tag row
                     RowLayout {
-                        spacing: t ? t.spaceSM : 8
+                        spacing: Theme.spaceSM
                         Repeater {
                             model: [
                                 localeManager.strings.about.tag_python,
@@ -154,14 +157,14 @@ Item {
                             delegate: Rectangle {
                                 implicitHeight: 24; radius: 12
                                 implicitWidth: tagLbl.implicitWidth + 16
-                                color: Qt.rgba(124, 108, 248, 0.10)
-                                border.color: Qt.rgba(124, 108, 248, 0.25)
+                                color: Theme.alpha(Theme.accent, 0.10)
+                                border.color: Theme.alpha(Theme.accent, 0.25)
                                 border.width: 1
                                 Text {
                                     id: tagLbl; anchors.centerIn: parent
                                     text: modelData; font.pixelSize: 11
                                     font.bold: true
-                                    color: t ? t.accentLight : "#a89bf9"
+                                    color: Theme.accentLight
                                 }
                             }
                         }
@@ -175,8 +178,8 @@ Item {
                 Layout.fillWidth: true
                 implicitHeight: supportCol.implicitHeight + 36
                 radius: 14
-                color: Qt.rgba(124, 108, 248, 0.05)
-                border.color: Qt.rgba(124, 108, 248, 0.20)
+                color: Theme.alpha(Theme.accent, 0.05)
+                border.color: Theme.alpha(Theme.accent, 0.20)
                 border.width: 1
 
                 ColumnLayout {
@@ -186,36 +189,27 @@ Item {
 
                     RowLayout {
                         spacing: 8
-                        Text { text: "❤️"; font.pixelSize: 15 }
-                        Text { text: localeManager.strings.about.support_title; font.pixelSize: 14; font.bold: true; color: t ? t.textPrimary : "#f0f0ff" }
+                        Icon { glyph: Icons.heart; size: 16; color: Theme.support }
+                        Text { text: localeManager.strings.about.support_title; font.pixelSize: 14; font.bold: true; color: Theme.textPrimary }
                     }
 
                     Text {
                         text: localeManager.strings.about.support_desc
-                        font.pixelSize: 12; color: t ? t.textSecondary : "#9090b8"
+                        font.pixelSize: 12; color: Theme.textSecondary
                         Layout.fillWidth: true; wrapMode: Text.Wrap
                     }
 
                     // Refined Patreon Button
                     Rectangle {
                         Layout.alignment: Qt.AlignHCenter
-                        implicitWidth: 260; implicitHeight: 38; radius: 9
-                        gradient: Gradient {
-                            orientation: Gradient.Horizontal
-                            GradientStop { position: 0.0; color: "#e85d04" }
-                            GradientStop { position: 1.0; color: "#f48c06" }
-                        }
-
-                        Rectangle {
-                            anchors.fill: parent; radius: parent.radius
-                            color: patrMouse.containsMouse ? Qt.rgba(255,255,255,0.12) : "transparent"
-                            Behavior on color { ColorAnimation { duration: 130 } }
-                        }
+                        implicitWidth: 260; implicitHeight: 38; radius: Theme.radiusControl
+                        color: patrMouse.containsMouse ? Theme.alpha(Theme.support, 0.85) : Theme.support
+                        Behavior on color { ColorAnimation { duration: 130 } }
 
                         RowLayout {
                             anchors.centerIn: parent; spacing: 8
-                            Text { text: "☕"; font.pixelSize: 13 }
-                            Text { text: localeManager.strings.about.patreon_button; color: "white"; font.pixelSize: 13; font.bold: true }
+                            Icon { glyph: Icons.heart; size: 14; color: Theme.white }
+                            Text { text: localeManager.strings.about.patreon_button; color: Theme.white; font.pixelSize: 13; font.bold: true }
                         }
 
                         MouseArea {
@@ -229,24 +223,24 @@ Item {
 
             // === Links Row ===
             RowLayout {
-                Layout.fillWidth: true; spacing: t ? t.spaceMD : 12
+                Layout.fillWidth: true; spacing: Theme.spaceMD
 
                 Repeater {
                     model: [
-                        { icon: "📦", label: localeManager.strings.about.link_github, url: "https://github.com/Lord0fTurk/RPGMLocalizer" },
-                        { icon: "📘", label: localeManager.strings.about.link_docs,   url: "https://github.com/Lord0fTurk/RPGMLocalizer/wiki" },
-                        { icon: "🐞", label: localeManager.strings.about.link_bug,    url: "https://github.com/Lord0fTurk/RPGMLocalizer/issues" },
+                        { icon: Icons.packageBox, label: localeManager.strings.about.link_github, url: "https://github.com/Lord0fTurk/RPGMLocalizer" },
+                        { icon: Icons.bookOpen, label: localeManager.strings.about.link_docs,   url: "https://github.com/Lord0fTurk/RPGMLocalizer/wiki" },
+                        { icon: Icons.flag, label: localeManager.strings.about.link_bug,    url: "https://github.com/Lord0fTurk/RPGMLocalizer/issues" },
                     ]
                     delegate: Rectangle {
-                        Layout.fillWidth: true; implicitHeight: 44; radius: t ? t.radiusMD : 10
-                        color: linkMouse.containsMouse ? (t ? t.bgHover : "#32324a") : (t ? t.bg3 : "#22222f")
-                        border.color: t ? t.border2 : "#3d3d55"; border.width: 1
+                        Layout.fillWidth: true; implicitHeight: 44; radius: Theme.radiusMD
+                        color: linkMouse.containsMouse ? Theme.bgHover : Theme.bg3
+                        border.color: Theme.border2; border.width: 1
                         Behavior on color { ColorAnimation { duration: 130 } }
 
                         RowLayout {
-                            anchors.centerIn: parent; spacing: t ? t.spaceSM : 8
-                            Text { text: modelData.icon; font.pixelSize: 14 }
-                            Text { text: modelData.label; font.pixelSize: t ? t.fontSizeSM : 12; color: t ? t.textSecondary : "#9090b8" }
+                            anchors.centerIn: parent; spacing: Theme.spaceSM
+                            Icon { glyph: modelData.icon; size: 15; color: Theme.textSecondary }
+                            Text { text: modelData.label; font.pixelSize: Theme.fontSizeSM; color: Theme.textSecondary }
                         }
                         MouseArea {
                             id: linkMouse; anchors.fill: parent

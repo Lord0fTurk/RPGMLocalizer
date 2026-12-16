@@ -8,9 +8,19 @@ from .js_ast_extractor import JavaScriptAstAuditExtractor
 
 
 def main() -> int:
+    args = sys.argv[1:]
     source = sys.stdin.buffer.read().decode("utf-8", errors="replace")
-    entries, _engine = JavaScriptAstAuditExtractor().extract_safe_sink_entries_from_source(source)
-    sys.stdout.buffer.write(json.dumps(entries, ensure_ascii=False).encode("utf-8"))
+    extractor = JavaScriptAstAuditExtractor()
+    if "--spans" in args:
+        spans, _engine = extractor.extract_safe_sink_spans_from_source(source)
+        payload: object = [list(item) for item in spans]
+    elif "--validate" in args:
+        valid, errors = extractor.validate_syntax_from_source(source)
+        payload = {"valid": valid, "errors": errors}
+    else:
+        entries, _engine = extractor.extract_safe_sink_entries_from_source(source)
+        payload = entries
+    sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
     return 0
 
 

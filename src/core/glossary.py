@@ -4,7 +4,7 @@ Ensures specific terms (character names, items, etc.) are translated consistentl
 """
 import json
 import re
-from typing import Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Tuple, Optional
 from pathlib import Path
 import logging
 
@@ -124,12 +124,23 @@ class Glossary:
         
         # Build normal pattern
         if normal_terms:
-            # Sort by length (longest first)
+            # Sort by length (longest first) so multi-character compounds win
             normal_terms.sort(key=len, reverse=True)
-            escaped = [re.escape(term) for term in normal_terms]
-            pattern_str = r'\b(' + '|'.join(escaped) + r')\b'
-            flags = 0 if self.case_sensitive else re.IGNORECASE
-            self._pattern = re.compile(pattern_str, flags)
+            term_patterns = [self._term_to_regex(term) for term in normal_terms if term]
+            if term_patterns:
+                pattern_str = '(' + '|'.join(term_patterns) + ')'
+                flags = 0 if self.case_sensitive else re.IGNORECASE
+                self._pattern = re.compile(pattern_str, flags)
+
+    @staticmethod
+    def _term_to_regex(term: str) -> str:
+        """Use ASCII word boundaries when edges are ASCII word chars; allow CJK inline matches."""
+        escaped = re.escape(term)
+        starts_ascii_word = term[0].isascii() and (term[0].isalnum() or term[0] == '_')
+        ends_ascii_word = term[-1].isascii() and (term[-1].isalnum() or term[-1] == '_')
+        prefix = r'\b' if starts_ascii_word else ''
+        suffix = r'\b' if ends_ascii_word else ''
+        return f'{prefix}{escaped}{suffix}'
     
     def protect_terms(self, text: str) -> Tuple[str, Dict[str, str]]:
         """

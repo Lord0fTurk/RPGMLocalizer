@@ -31,8 +31,8 @@ class PluginFamilyRegistry:
                 asset_heavy=False,
                 code_heavy=True,
                 embedded_json_heavy=True,
-                text_hints=("menu", "message", "status", "choice", "help", "title", "command", "text", "label", "description"),
-                technical_hints=("bind", "eval", "script", "code", "symbol", "file", "font"),
+                text_hints=("vocab", "menu", "message", "status", "choice", "help", "title", "command", "text", "label", "description"),
+                technical_hints=("bind", "eval", "script", "code", "symbol", "file", "font", "icon", "switch", "variable"),
             )),
             (re.compile(r"^mog_", re.IGNORECASE), PluginFamilyProfile(
                 name="MOG",
@@ -145,16 +145,6 @@ class PluginFamilyRegistry:
                 embedded_json_heavy=True,
                 text_hints=("name", "description", "text", "title", "label", "toast", "reward", "popup", "help"),
                 technical_hints=("switch", "variable", "category", "points", "difficulty", "image", "file", "sound", "eval", "code"),
-            )),
-            # VisuStella MZ (VisuMZ_*) — heavily structured, Vocab params contain UI labels
-            (re.compile(r"^visumz_", re.IGNORECASE), PluginFamilyProfile(
-                name="VisuStella MZ",
-                allow_single_word_text=True,
-                asset_heavy=False,
-                code_heavy=True,
-                embedded_json_heavy=True,
-                text_hints=("vocab", "text", "name", "label", "title", "message", "description", "help", "command"),
-                technical_hints=("bind", "eval", "script", "code", "symbol", "file", "font", "icon", "switch", "variable"),
             )),
             # Third-party community authors — permissive: single-word UI labels common
             (re.compile(r"^(irina|ramza|szyu|hakuen|cae_|eli_|aerosys|krd_|ossra|chaucer|salted)_?", re.IGNORECASE), PluginFamilyProfile(

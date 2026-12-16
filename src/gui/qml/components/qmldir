@@ -1,0 +1,12 @@
+singleton Theme 1.0 Theme.qml
+singleton Icons 1.0 Icons.qml
+Icon 1.0 Icon.qml
+IconLabel 1.0 IconLabel.qml
+AutoTranslateDialog 1.0 AutoTranslateDialog.qml
+BatchReplaceDialog 1.0 BatchReplaceDialog.qml
+CompletionDialog 1.0 CompletionDialog.qml
+ShimmerProgressBar 1.0 ShimmerProgressBar.qml
+TactileButton 1.0 TactileButton.qml
+ToastNotification 1.0 ToastNotification.qml
+WarningDialog 1.0 WarningDialog.qml
+Sidebar 1.0 Sidebar.qml

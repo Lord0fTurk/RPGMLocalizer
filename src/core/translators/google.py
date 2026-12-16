@@ -601,6 +601,14 @@ class GoogleTranslator(BaseTranslator):
             return req.get("target_lang") or meta_tgt or default
         return default
 
+    @staticmethod
+    def _has_batch_separator_remnant(part: str) -> bool:
+        """Detect leaked batch/API separators without rejecting valid text/merge boundaries."""
+        if not part:
+            return False
+        cleaned = part.replace("|||RPGMSEP_M|||", "").replace("|||RPGMSEP_I|||", "")
+        return any(sep in cleaned for sep in ("|||", "RPGMSEP", "SEP777", "TXTSEG", "ТХЦЭГ", "THCEG"))
+
     async def _try_batch_separator(
         self, requests: Sequence[Any]
     ) -> Optional[List[TranslationResult]]:
@@ -628,7 +636,7 @@ class GoogleTranslator(BaseTranslator):
 
         # RenLocalizer Separator Bleeding & Remnant Guard
         for part in translated_parts:
-            if any(sep in part for sep in ("|||", "RPGMSEP", "SEP777", "TXTSEG", "ТХЦЭГ", "THCEG")):
+            if self._has_batch_separator_remnant(part):
                 self.logger.debug("Batch-sep: separator remnant found in translated part, discarding batch")
                 return None
 
@@ -675,7 +683,7 @@ class GoogleTranslator(BaseTranslator):
         if translations and len(translations) == len(raw_texts):
             # RenLocalizer Separator Bleeding & Remnant Guard
             for part in translations:
-                if any(sep in part for sep in ("|||", "RPGMSEP", "SEP777", "TXTSEG", "ТХЦЭГ", "THCEG")):
+                if self._has_batch_separator_remnant(part):
                     self.logger.debug("Batch-alternate: separator remnant found in translated part, discarding batch")
                     return None
 
@@ -699,12 +707,13 @@ class GoogleTranslator(BaseTranslator):
         meta = self._extract_meta(req)
         src = self._extract_src(req)
         tgt = self._extract_tgt(req)
-        orig = meta.get("original_text", self._extract_req_text(req))
+        send_text = self._extract_req_text(req)
+        orig = meta.get("original_text", send_text)
 
-        p_text, p_map = protect_rpgm_syntax(orig)
+        p_text, p_map = protect_rpgm_syntax(send_text)
         trans_list = await self._try_translate(p_text, src, tgt, expected_count=1)
         if trans_list and trans_list[0]:
-            final_text = restore_rpgm_syntax(trans_list[0], p_map, original_text=orig)
+            final_text = restore_rpgm_syntax(trans_list[0], p_map, original_text=send_text)
             return TranslationResult(
                 original_text=orig,
                 translated_text=final_text,

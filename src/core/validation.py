@@ -79,9 +79,10 @@ class Validator:
             if len(original_data) != len(translated_data):
                 logger.error(f"List length mismatch: {len(original_data)} vs {len(translated_data)}")
                 return False
-            # Check first item's structure if list is not empty
-            if len(original_data) > 0:
-                return Validator.validate_json_structure(original_data[0], translated_data[0])
+            for idx, (orig_item, trans_item) in enumerate(zip(original_data, translated_data)):
+                if not Validator.validate_json_structure(orig_item, trans_item):
+                    logger.error(f"Structure mismatch at list index {idx}")
+                    return False
             return True
             
         if isinstance(original_data, dict):
@@ -167,37 +168,56 @@ class Validator:
     def validate_js_syntax(js_code: str) -> ValidationResult:
         """
         Validate JavaScript syntax using tree-sitter AST parser.
-        Ensures modified JavaScript plugin or source files have no syntax errors before writing to disk.
+        On Windows, executes validation inside the isolated JS AST worker process.
         """
         if not js_code or not js_code.strip():
             return ValidationResult.success()
 
+        import json
+        import subprocess
+        import sys
+
+        if sys.platform == "win32":
+            command = (
+                [sys.executable, "--js-ast-worker", "--validate"]
+                if getattr(sys, "frozen", False)
+                else [sys.executable, "-m", "src.core.parsers.js_ast_worker", "--validate"]
+            )
+            try:
+                completed = subprocess.run(
+                    command,
+                    input=js_code.encode("utf-8", errors="replace"),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=30,
+                    check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if completed.returncode != 0:
+                    err_tail = completed.stderr.decode("utf-8", errors="replace")[-300:]
+                    msg = f"JavaScript syntax validation worker failed ({completed.returncode}): {err_tail}"
+                    logger.error(msg)
+                    return ValidationResult.failure([msg])
+                result_payload = json.loads(completed.stdout.decode("utf-8"))
+                if not result_payload.get("valid", True):
+                    error_locs = result_payload.get("errors") or []
+                    loc_str = f" at {', '.join(error_locs)}" if error_locs else ""
+                    msg = f"JavaScript syntax error detected in parsed AST{loc_str}"
+                    logger.error(msg)
+                    return ValidationResult.failure([msg])
+                return ValidationResult.success({"byte_size": len(js_code)})
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                logger.warning(f"Isolated JS validation unavailable, falling back to locked AST check: {exc}")
+
         try:
-            from tree_sitter import Language, Parser
-            import tree_sitter_javascript
+            from src.core.parsers.js_ast_extractor import JavaScriptAstAuditExtractor
 
-            lang = Language(tree_sitter_javascript.language())
-            parser = Parser(lang)
-            tree = parser.parse(js_code.encode("utf-8"))
-
-            if tree.root_node.has_error:
-                def _collect_errors(node: Any, limit: int = 3) -> List[str]:
-                    errs: List[str] = []
-                    if node.has_error:
-                        if node.is_error or node.is_missing:
-                            errs.append(f"line {node.start_point[0] + 1}, col {node.start_point[1]}")
-                        for child in node.children:
-                            if len(errs) >= limit:
-                                break
-                            errs.extend(_collect_errors(child, limit - len(errs)))
-                    return errs
-
-                error_locs = _collect_errors(tree.root_node)
+            valid, error_locs = JavaScriptAstAuditExtractor().validate_syntax_from_source(js_code)
+            if not valid:
                 loc_str = f" at {', '.join(error_locs)}" if error_locs else ""
                 msg = f"JavaScript syntax error detected in parsed AST{loc_str}"
                 logger.error(msg)
                 return ValidationResult.failure([msg])
-
             return ValidationResult.success({"byte_size": len(js_code)})
         except Exception as exc:
             logger.warning(f"Tree-sitter JS validation skipped or encountered an error: {exc}")

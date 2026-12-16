@@ -43,8 +43,6 @@ def main() -> None:
         if non_daemon:
             os._exit(0)
 
-    app.aboutToQuit.connect(_force_exit)
-
     settings_backend = SettingsBackend()
 
     from src.backend.locale_manager import LocaleManager
@@ -54,6 +52,11 @@ def main() -> None:
 
     from src.backend.editor_backend import EditorBackend
     editor_backend = EditorBackend(app_backend, settings_backend)
+
+    # Connect LAST: Qt runs aboutToQuit slots in connection order, so this must
+    # follow AppBackend.shutdown (connected in its __init__). Otherwise a stuck
+    # worker thread makes os._exit() skip the graceful stop/cleanup entirely.
+    app.aboutToQuit.connect(_force_exit)
 
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("appBackend", app_backend)

@@ -7,6 +7,7 @@ Rectangle {
     property string label: "Button"
     property string variant: "accent" // "accent", "ghost", "danger"
     property bool enabled_: true
+    property string glyph: ""
 
     signal clicked()
 
@@ -20,45 +21,40 @@ Rectangle {
         NumberAnimation { duration: 90; easing.type: Easing.OutQuad }
     }
 
+    Behavior on color { ColorAnimation { duration: Theme.animFast } }
+
     Behavior on opacity {
         NumberAnimation { duration: 150 }
     }
 
-    gradient: root.variant === "accent" ? accentGrad : null
     color: {
-        if (root.variant === "accent") return "transparent"
-        if (root.variant === "danger") return btnMouse.pressed ? "#dc2626" : "#ef4444"
+        if (root.variant === "accent") return btnMouse.containsMouse ? Theme.accentHover : Theme.accent
+        if (root.variant === "danger") return btnMouse.pressed ? Theme.statusDanger : Theme.statusDanger
         // ghost variant
-        if (btnMouse.pressed) return root.themeObj ? root.themeObj.bg4 : "#2a2a3a"
-        if (btnMouse.containsMouse) return root.themeObj ? root.themeObj.bgHover : "#32324a"
+        if (btnMouse.pressed) return Theme.bg4
+        if (btnMouse.containsMouse) return Theme.bgHover
         return "transparent"
     }
 
     border.width: root.variant === "ghost" ? 1 : 0
-    border.color: root.themeObj ? root.themeObj.border2 : "#3d3d55"
-
-    Gradient {
-        id: accentGrad
-        orientation: Gradient.Horizontal
-        GradientStop { position: 0.0; color: root.themeObj ? root.themeObj.accentDark : "#5a4dd4" }
-        GradientStop { position: 1.0; color: root.themeObj ? root.themeObj.accent : "#7c6cf8" }
-    }
+    border.color: Theme.border2
 
     // Hover glow highlight
     Rectangle {
         anchors.fill: parent
         radius: parent.radius
-        color: btnMouse.containsMouse ? Qt.rgba(255, 255, 255, 0.08) : "transparent"
+        color: (btnMouse.pressed && root.variant !== "accent") ? Theme.overlayPress : "transparent"
         Behavior on color { ColorAnimation { duration: 120 } }
     }
 
-    Text {
+    IconLabel {
         id: btnText
         anchors.centerIn: parent
+        glyph: root.glyph
         text: root.label
         font.pixelSize: 13
         font.bold: true
-        color: root.variant === "ghost" ? (root.themeObj ? root.themeObj.textSecondary : "#9090b8") : "white"
+        color: root.variant === "ghost" ? Theme.textSecondary : (root.variant === "danger" ? Theme.white : Theme.textOnAccent)
     }
 
     MouseArea {

@@ -22,8 +22,8 @@ Popup {
 
     background: Rectangle {
         radius: 14
-        color: root.themeObj ? root.themeObj.bg2 : "#1a1a24"
-        border.color: root.themeObj ? root.themeObj.border2 : "#3d3d55"
+        color: Theme.bg2
+        border.color: Theme.border2
         border.width: 1
     }
 
@@ -41,12 +41,13 @@ Popup {
                 width: 32
                 height: 32
                 radius: 16
-                color: Qt.rgba(250/255, 204/255, 21/255, 0.15)
+                color: Theme.alpha(Theme.statusWarning, 0.15)
                 Text {
                     anchors.centerIn: parent
-                    text: "⚠"
+                    text: Icons.triangleAlert
+                    font.family: Icons.family
                     font.pixelSize: 16
-                    color: "#facc15"
+                    color: Theme.statusWarning
                 }
             }
 
@@ -54,7 +55,7 @@ Popup {
                 text: root.title
                 font.pixelSize: 16
                 font.bold: true
-                color: root.themeObj ? root.themeObj.textPrimary : "#f0f0ff"
+                color: Theme.textPrimary
                 Layout.fillWidth: true
             }
         }
@@ -62,7 +63,7 @@ Popup {
         Text {
             text: root.message
             font.pixelSize: 13
-            color: root.themeObj ? root.themeObj.textSecondary : "#9090b8"
+            color: Theme.textSecondary
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
         }
@@ -80,13 +81,13 @@ Popup {
                 implicitHeight: 34
                 radius: 8
                 color: "transparent"
-                border.color: root.themeObj ? root.themeObj.border2 : "#3d3d55"
+                border.color: Theme.border2
                 border.width: 1
 
                 Text {
                     anchors.centerIn: parent
                     text: root.cancelText
-                    color: root.themeObj ? root.themeObj.textSecondary : "#9090b8"
+                    color: Theme.textSecondary
                     font.pixelSize: 12
                 }
 
@@ -104,12 +105,12 @@ Popup {
                 implicitWidth: 96
                 implicitHeight: 34
                 radius: 8
-                color: root.themeObj ? root.themeObj.accent : "#7c6cf8"
+                color: Theme.accent
 
                 Text {
                     anchors.centerIn: parent
                     text: root.confirmText
-                    color: "white"
+                    color: Theme.textOnAccent
                     font.pixelSize: 12
                     font.bold: true
                 }

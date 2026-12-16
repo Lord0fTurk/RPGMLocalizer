@@ -19,9 +19,12 @@ from .services import (
     LocalLLMTranslator,
     HyMT2Translator,
     OpenAICompatibleTranslator,
+    OpenRouterTranslator,
     PseudoTranslator,
     SegmentBatchTranslator,
 )
+
+from .nvidia import NvidiaTranslator
 
 __all__ = [
     "BaseTranslator",
@@ -38,6 +41,8 @@ __all__ = [
     "DeepSeekTranslator",
     "LocalLLMTranslator",
     "HyMT2Translator",
+    "OpenRouterTranslator",
+    "NvidiaTranslator",
     "SegmentBatchTranslator",
     "create_translator",
 ]

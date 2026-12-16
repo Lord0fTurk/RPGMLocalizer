@@ -26,6 +26,8 @@ class TranslationEngine(Enum):
     HY_MT2 = "hy_mt2"
     OLLAMA = "ollama"
     DEEPSEEK = "deepseek"
+    OPENROUTER = "openrouter"
+    NVIDIA = "nvidia"
     LIBRETRANSLATE = "libretranslate"
     PSEUDO = "pseudo"
 
